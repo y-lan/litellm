@@ -6,6 +6,7 @@
 //! the pick, `admit` runs on the picked deployment and may refuse it, and `settle` runs once the
 //! attempt's outcome is known. A check lacking a stage has no arm for it.
 
+mod encrypted_content_affinity;
 mod enforce_model_rate_limits;
 
 pub use enforce_model_rate_limits::{IoReservation, Taken};
@@ -94,14 +95,13 @@ pub(crate) enum Settled<'a> {
 pub fn core_runs(check: &OptionalPreCallCheck) -> bool {
     use OptionalPreCallCheck::*;
     match check {
-        EnforceModelRateLimits => true,
+        EnforceModelRateLimits | EncryptedContentAffinity => true,
         PromptCaching
         | RouterBudgetLimiting
         | ResponsesApiDeploymentCheck
         | DeploymentAffinity
         | SessionAffinity
         | ForwardClientHeadersByModelGroup
-        | EncryptedContentAffinity
         | Other(_) => false,
     }
 }
@@ -126,9 +126,13 @@ impl PreCallChecks {
 
     /// Whether any check has a `filter` stage, and so needs the host's [`FilterFacts`].
     pub(crate) fn filters(&self) -> bool {
-        self.listed
-            .iter()
-            .any(|check| matches!(check, OptionalPreCallCheck::EnforceModelRateLimits))
+        self.listed.iter().any(|check| {
+            matches!(
+                check,
+                OptionalPreCallCheck::EnforceModelRateLimits
+                    | OptionalPreCallCheck::EncryptedContentAffinity
+            )
+        })
     }
 
     /// Each check's `filter` stage, before the pick.
@@ -141,10 +145,12 @@ impl PreCallChecks {
     ) -> Filtered {
         let mut kept = candidates;
         for check in self.listed.iter() {
-            #[expect(clippy::single_match, reason = "one arm per check with a filter stage")]
             match check {
                 OptionalPreCallCheck::EnforceModelRateLimits => {
                     kept = enforce_model_rate_limits::filter(cache, kept, facts, now).await;
+                }
+                OptionalPreCallCheck::EncryptedContentAffinity => {
+                    kept = encrypted_content_affinity::filter(kept);
                 }
                 _ => {}
             }
