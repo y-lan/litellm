@@ -2660,7 +2660,16 @@ class GuardedResponsesWsFrame:
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
-ResponsesWsTurnUsageRecorder: TypeAlias = Callable[[Mapping[str, object], int], Awaitable[None]]
+
+
+class ResponsesWsTurnUsageRecorder(Protocol):
+    """Counts a finished Responses websocket turn against its deployment."""
+
+    async def __call__(self, turn_litellm_params: Mapping[str, object], usage: object) -> None: ...
+
+    async def settle_io(self, turn_kwargs: Mapping[str, object], usage: object) -> None:
+        """Settle only the io token reservation a finished turn's request carries."""
+        ...
 
 
 class ResponsesWsFrameRejection(ValueError):
@@ -2993,7 +3002,7 @@ class ResponsesWebSocketStreaming:
             usage: Final = ResponsesWebSocketTokenUsageProcessor.collect_and_combine_usage_from_responses_ws_results(
                 turn.events
             )
-            await _finish_even_if_cancelled(self.turn_usage_recorder(turn_litellm_params, usage.total_tokens))
+            await _finish_even_if_cancelled(self.turn_usage_recorder(turn_litellm_params, usage))
         except Exception as e:  # noqa: BLE001  # a turn not counted early is still counted by its logging
             verbose_logger.debug("Responses WS turn usage not counted before its terminal event: %s", e)
 
@@ -3494,11 +3503,13 @@ class ManagedResponsesWebSocketHandler:
         frame_guard: ResponsesWsFrameGuard | None = None,
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        turn_usage_recorder: ResponsesWsTurnUsageRecorder | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
         self.model = model
         self.frame_guard = frame_guard
+        self.turn_usage_recorder: Final = turn_usage_recorder
         self.on_unfinished_turn: Callable[[], None] | None = on_unfinished_turn
         self.guardrail_callbacks: tuple[PresidioGuardrailCallback, ...] = tuple(guardrail_callbacks or ())
         self._pii_tokens: Mapping[str, str] = {}
@@ -4035,7 +4046,20 @@ class ManagedResponsesWebSocketHandler:
             await self._send_frame(_turn_failure_frame(exc))
             return
 
+        await self._settle_turn_io(call_kwargs, terminal_event)
         self._save_turn_history(terminal_event, prior_history, current_messages)
+
+    async def _settle_turn_io(self, call_kwargs: Mapping[str, object], terminal_event: object) -> None:
+        """The turn's io token reservation settles on its terminal event's usage. Its own logging counts
+        the rest of its usage, so only the io token half runs here."""
+        if self.turn_usage_recorder is None or not _is_json_object(terminal_event):
+            return
+        response: Final = terminal_event.get("response")
+        usage: Final = response.get("usage") if _is_json_object(response) else None
+        try:
+            await self.turn_usage_recorder.settle_io(call_kwargs, usage)
+        except Exception as e:  # noqa: BLE001  # a turn's io tokens not settled never fail the turn
+            verbose_logger.debug("ManagedResponsesWS: turn io tokens not settled: %s", e)
 
     # ------------------------------------------------------------------
     # Main entry point

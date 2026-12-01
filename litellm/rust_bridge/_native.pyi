@@ -3401,6 +3401,9 @@ class RouterCoreHandle:
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
     ) -> RouterCall[_SuccessReportSteps]: ...
+    # Admit a later turn of a Responses websocket open on a deployment, driven like `report_success`;
+    # `done` carries `reservation` and `failed` the refusal.
+    def admit_io_turn(self, deployment_id: str, input_tokens: int) -> RouterCall[_SuccessReportSteps]: ...
     # Settle the io token reservation a deferred stream's attempt carried, driven like `report_success`.
     def settle_io(
         self, reservation: Mapping[str, object], io_usage: tuple[int, int] | None = None

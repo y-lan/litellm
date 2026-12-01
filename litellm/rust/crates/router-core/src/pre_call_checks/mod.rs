@@ -2,9 +2,9 @@
 //! out, and a host that runs them all leaves [`PreCallChecks`] empty, so no check runs twice.
 //!
 //! Each check is up to three stages, one function each in the check's own file, that
-//! [`PreCallChecks`] dispatches by `match` in config order. `admit` runs on the picked deployment
-//! and may refuse it, and `settle` runs once the attempt's outcome is known. A check lacking a
-//! stage has no arm for it.
+//! [`PreCallChecks`] dispatches by `match` in config order. `filter` narrows the candidates before
+//! the pick, `admit` runs on the picked deployment and may refuse it, and `settle` runs once the
+//! attempt's outcome is known. A check lacking a stage has no arm for it.
 
 mod enforce_model_rate_limits;
 
@@ -28,6 +28,26 @@ use crate::{
 pub struct PreCallChecks {
     listed: Arc<[OptionalPreCallCheck]>,
     rate_limits: Arc<enforce_model_rate_limits::Warned>,
+}
+
+/// What the host knows of a request that a check's `filter` stage reads.
+pub(crate) struct FilterFacts {
+    /// A new Responses websocket's first turn, in input tokens on each candidate's tokenizer;
+    /// `None` for any other request.
+    pub(crate) turn_tokens: Option<Vec<u64>>,
+}
+
+/// The candidates the checks' `filter` stages kept.
+pub(crate) struct Filtered {
+    pub(crate) kept: Vec<Arc<Deployment>>,
+}
+
+/// What a check's `admit` stage admits.
+pub(crate) enum Admission<'a> {
+    /// An attempt on the picked deployment, with the host's io token facts when it reserves them.
+    Attempt(Option<&'a IoTokenFacts>),
+    /// A later turn on a Responses websocket already open on the deployment.
+    Turn { input_tokens: u64 },
 }
 
 /// What admitting an attempt took, which its `settle` stage settles.
@@ -104,6 +124,34 @@ impl PreCallChecks {
         }
     }
 
+    /// Whether any check has a `filter` stage, and so needs the host's [`FilterFacts`].
+    pub(crate) fn filters(&self) -> bool {
+        self.listed
+            .iter()
+            .any(|check| matches!(check, OptionalPreCallCheck::EnforceModelRateLimits))
+    }
+
+    /// Each check's `filter` stage, before the pick.
+    pub(crate) async fn filter(
+        &self,
+        cache: &impl RouterCache,
+        candidates: Vec<Arc<Deployment>>,
+        facts: &FilterFacts,
+        now: SystemTime,
+    ) -> Filtered {
+        let mut kept = candidates;
+        for check in self.listed.iter() {
+            #[expect(clippy::single_match, reason = "one arm per check with a filter stage")]
+            match check {
+                OptionalPreCallCheck::EnforceModelRateLimits => {
+                    kept = enforce_model_rate_limits::filter(cache, kept, facts, now).await;
+                }
+                _ => {}
+            }
+        }
+        Filtered { kept }
+    }
+
     /// Whether an attempt on `deployment` reserves from its `itpm`/`otpm` windows, and so needs
     /// the host's [`IoTokenFacts`].
     pub(crate) fn reserves_io_tokens(&self, deployment: &Deployment) -> bool {
@@ -115,13 +163,13 @@ impl PreCallChecks {
         })
     }
 
-    /// `async_pre_call_check` on the picked deployment. The first refusal ends the attempt, and
-    /// hands back what the checks before it took.
+    /// Each check's `admit` stage on the picked deployment. The first refusal ends the attempt,
+    /// and hands back what the checks before it took.
     pub(crate) async fn admit(
         &self,
         cache: &impl RouterCache,
         deployment: &Deployment,
-        io_facts: Option<&IoTokenFacts>,
+        admission: Admission<'_>,
         now: SystemTime,
     ) -> Result<Admitted, Error> {
         let mut admitted = Admitted::default();
@@ -133,7 +181,7 @@ impl PreCallChecks {
                         cache,
                         deployment,
                         &self.rate_limits,
-                        io_facts,
+                        &admission,
                         now,
                     )
                     .await

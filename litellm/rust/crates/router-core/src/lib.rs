@@ -579,6 +579,33 @@ impl Router {
         }
     }
 
+    /// `async_admit_deployment_turn`'s io token half: a later turn of a Responses websocket open on
+    /// `deployment_id` is admitted on `input_tokens`. The reservation (of nothing) names the
+    /// windows its usage is charged to when the turn finishes; `None` without io token limits.
+    pub async fn admit_io_turn<C: RouterCache>(
+        &self,
+        cache: &C,
+        deployment_id: &str,
+        input_tokens: u64,
+    ) -> Result<Option<pre_call_checks::IoReservation>, Error> {
+        let snapshot = self.core.snapshot.load_full();
+        let Some(deployment) = snapshot.registry.deployment(deployment_id) else {
+            return Ok(None);
+        };
+        let admitted = self
+            .core
+            .config
+            .pre_call_checks
+            .admit(
+                cache,
+                &deployment,
+                pre_call_checks::Admission::Turn { input_tokens },
+                self.core.clock.now(),
+            )
+            .await?;
+        Ok(admitted.io_reservation().cloned())
+    }
+
     /// Settles an io token reservation a deferred stream's host held until the stream's usage was
     /// known: on the tokens it `used`, all of it handed back on none, kept on `None`.
     pub async fn settle_io<C: RouterCache>(

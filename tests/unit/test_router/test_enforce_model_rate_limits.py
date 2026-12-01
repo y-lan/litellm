@@ -19,7 +19,6 @@ from litellm import Router
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.redis.stores.router_usage import CounterKind, UsageCounter
 from litellm.router_config import build_router_config
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
 from litellm.utils import get_utc_datetime
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, UsageHost
 
@@ -193,7 +192,7 @@ async def test_turning_model_rate_limits_off_and_on_at_runtime_stops_and_resumes
     finally:
         router.discard()
 
-    assert registered == [IOTokenRateLimitCheck]
+    assert registered == []
 
 
 @pytest.mark.asyncio

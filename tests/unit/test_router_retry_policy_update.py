@@ -27,11 +27,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
-
 import litellm
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
 from litellm.types.router import RetryPolicy, UpdateRouterConfig
 
@@ -189,7 +187,6 @@ def test_update_settings_replaces_toggleable_pre_call_checks():
 
     assert not any(isinstance(callback, PromptCachingDeploymentCheck) for callback in (router.optional_callbacks or []))
     assert not any(isinstance(callback, PromptCachingDeploymentCheck) for callback in litellm.callbacks)
-    assert any(isinstance(callback, IOTokenRateLimitCheck) for callback in (router.optional_callbacks or []))
 
 
 def test_update_settings_clears_omitted_encrypted_content_affinity_check():
