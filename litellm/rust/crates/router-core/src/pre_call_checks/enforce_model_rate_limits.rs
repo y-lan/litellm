@@ -219,6 +219,15 @@ pub(crate) struct Admitted {
     pub(crate) io: Option<IoReservation>,
 }
 
+impl Admitted {
+    pub(crate) fn reserved(reservation: IoReservation) -> Self {
+        Self {
+            charged: Charged::new(),
+            io: Some(reservation),
+        }
+    }
+}
+
 /// Whether an attempt on `deployment` reserves from its `itpm`/`otpm` windows.
 pub(crate) fn reserves_io_tokens(deployment: &Deployment) -> bool {
     deployment.has_io_token_limits()

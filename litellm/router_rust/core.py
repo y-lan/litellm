@@ -2042,6 +2042,15 @@ class RustCore(
         self._resolved = dataclasses.replace(self._resolved, routing_plugins=tuple(live))  # pyright: ignore[reportArgumentType]  # the plugins as listed
         self._rebuild()
 
+    async def settle_io(self, reservation: object, used: tuple[int, int] | None) -> None:
+        """Router-core settles the io token reservation a stream carried once it ended: on what it
+        ``used``, kept on ``None``."""
+        _ = await self._drive_cache_steps(self._handle.settle_io(as_str_mapping(reservation) or {}, used))
+
+    def settle_io_sync(self, reservation: object, used: tuple[int, int] | None) -> None:
+        """``settle_io`` for a sync stream."""
+        _ = self._drive_sync_steps(self._handle.settle_io(as_str_mapping(reservation) or {}, used))
+
     def _set_model_rate_limits(self, enforced: bool) -> None:
         """``enforce_model_rate_limits`` turned on or off: a new Rust core that runs it, or not."""
         if enforced == self._enforces_model_rate_limits:
@@ -5405,6 +5414,7 @@ class _Driver:
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
             slot=slot,
+            io_reservation=step.get("io_reservation"),
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
         )

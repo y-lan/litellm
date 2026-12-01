@@ -81,6 +81,7 @@ from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.surface.health import failure_already_logged, logged_call
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import usage_io_split
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
 from litellm.types.utils import CostBreakdown, ModelResponseStream, Usage
 
@@ -144,6 +145,8 @@ class StreamAttempt:
     # attempt's failure blocks this one's report, the stream's own log of its failure does not.
     failure_logged_before: frozenset[str] = frozenset()
     counted_tokens: int = 0
+    # What router-core reserved from the deployment's io token windows, settled when the stream ends.
+    io_reservation: object = None
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
     caller_key_origin: str | None = None
     outcome_reported: bool = False
@@ -251,20 +254,26 @@ class StreamAttempt:
         self.outcome_reported = True
         return True
 
-    def report_success(self, total_tokens: int, last: object = None) -> None:
-        """The stream ended: count its success and the tokens the attempt did not count, and re-pin
-        the session on ``last``, the stream's final item (``deployment_callback_on_success``), in the
-        background."""
+    def report_success(self, total_tokens: int, last: object = None, io_usage: tuple[int, int] | None = None) -> None:
+        """The stream ended: count its success and the tokens the attempt did not count, settle its io
+        token reservation on ``io_usage``, and re-pin the session on ``last``, the stream's final item
+        (``deployment_callback_on_success``), in the background."""
         if self._claim():
+            if self.io_reservation is not None:
+                _record_in_background(self.core.settle_io(self.io_reservation, io_usage))
             logged: Final = {**self.logged(), "standard_logging_object": {"total_tokens": total_tokens}}
             _record_in_background(self.core.report_stream_success(logged, last, self._callbacks(sync=False)))
 
     def report_failure(self, error: BaseException) -> None:
-        """The stream failed after it opened: count the failure, cool down by the rules and count one
-        more request (``async_deployment_callback_on_failure``), in the background. A logging object
-        shared with an earlier failure blocks it, read when the wrapper took the stream: the stream's own
-        failure log marks the same object before this runs."""
-        if self._claim() and "async_failure" not in self.failure_logged_before:
+        """The stream failed after it opened: hand back its io token reservation, count the failure,
+        cool down by the rules and count one more request (``async_deployment_callback_on_failure``),
+        in the background. A logging object shared with an earlier failure blocks the count, read when
+        the wrapper took the stream: the stream's own failure log marks the same object before this runs."""
+        if not self._claim():
+            return
+        if self.io_reservation is not None:
+            _record_in_background(self.core.settle_io(self.io_reservation, (0, 0)))
+        if "async_failure" not in self.failure_logged_before:
             self.failure_recording = _record_in_background(
                 self.core.report_stream_failure(
                     self.failure_logged(error), self._callbacks(sync=False), sent=self.request
@@ -285,14 +294,24 @@ class StreamAttempt:
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
 
-    def report_success_sync(self) -> None:
-        """A sync stream ended: a sync call's success callback counts the success alone."""
+    def report_success_sync(self, io_usage: tuple[int, int] | None = None) -> None:
+        """A sync stream ended: its io token reservation settles on ``io_usage``, and a sync call's
+        success callback counts the success alone."""
         if self._claim():
+            reservation: Final = self.io_reservation
+            if reservation is not None:
+                _record_now(lambda: self.core.settle_io_sync(reservation, io_usage))
             _record_now(lambda: self.core.report_stream_success_sync(self.logged(), self._callbacks(sync=True)))
 
     def report_failure_sync(self, error: BaseException) -> None:
-        """A sync stream failed after it opened: counted and cooled down, with no request counted."""
-        if self._claim() and "sync_failure" not in self.failure_logged_before:
+        """A sync stream failed after it opened: its io token reservation goes back, and the failure is
+        counted and cooled down, with no request counted."""
+        if not self._claim():
+            return
+        reservation: Final = self.io_reservation
+        if reservation is not None:
+            _record_now(lambda: self.core.settle_io_sync(reservation, (0, 0)))
+        if "sync_failure" not in self.failure_logged_before:
             logged: Final = self.failure_logged(error)
             _record_now(
                 lambda: self.core.report_stream_failure_sync(logged, self._callbacks(sync=True), sent=self.request)
@@ -345,6 +364,7 @@ async def _areported(
     observe: Callable[[object], None] | None = None,
     *,
     fails_before_first_item: bool = True,
+    io_usage: "Callable[[object], tuple[int, int] | None]" = lambda _last: None,
 ) -> AsyncGenerator[_ItemT, None]:
     """``items``, reporting the attempt's stream once they end: a success with the tokens
     ``total_tokens`` reads off the last item, or the failure they raise, unless they raise it before
@@ -366,17 +386,35 @@ async def _areported(
         else:
             attempt.outcome_reported = True  # rebind-ok: a stream that never opened counts nothing
         raise
-    attempt.report_success(total_tokens(last), last)
+    attempt.report_success(total_tokens(last), last, io_usage(last))
 
 
 def _reported(attempt: StreamAttempt, items: Iterable[_ItemT]) -> Generator[_ItemT, None, None]:
-    """``_areported`` for a sync stream, whose success counts no tokens."""
+    """``_areported`` for a sync chat stream, whose success counts no tokens."""
+    last: object = None  # rebind-ok: the newest item
     try:
-        yield from items
+        for item in items:
+            last = item
+            yield item
     except Exception as error:
         attempt.report_failure_sync(error)
         raise
-    attempt.report_success_sync()
+    attempt.report_success_sync(_chat_io_usage(last))
+
+
+def _chat_io_usage(last: object) -> tuple[int, int] | None:
+    """The input/output split of a finished chat stream: its usage chunk's, else the final usage
+    its last chunk's hidden params carry once the stream assembled its response."""
+    return usage_io_split(getattr(last, "usage", None)) or usage_io_split((get_hidden_params(last) or {}).get("usage"))
+
+
+def _responses_io_usage(last: object, source: object) -> tuple[int, int] | None:
+    """The input/output split of a finished Responses stream: its terminal event's response usage."""
+    for event in (last, getattr(source, "completed_response", None)):
+        split = usage_io_split(getattr(getattr(event, "response", None), "usage", None))
+        if split is not None:
+            return split
+    return None
 
 
 def _usage_total_tokens(usage: object) -> int:
@@ -445,6 +483,13 @@ class _AnthropicStreamUsage:
 
     def total_tokens(self, _last: object = None) -> int:
         return sum(self._prompt.values()) + self._output
+
+    def io_usage(self, _last: object = None) -> tuple[int, int] | None:
+        """The input itpm counts (cache writes included, cache reads not) and the output."""
+        if not self._prompt and not self._output:
+            return None
+        billable: Final = self._prompt.get("input_tokens", 0) + self._prompt.get("cache_creation_input_tokens", 0)
+        return billable, self._output
 
 
 # --- the first chunk ----------------------------------------------------------------------------
@@ -1034,6 +1079,7 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
                     self._source_stream.logging_obj.model_call_details.get("standard_logging_object")
                 ),
                 last,
+                _chat_io_usage(last) or usage_io_split(self._source_stream.final_usage()),
             )
 
     async def aclose(self) -> None:
@@ -1098,7 +1144,9 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:
         fallback_response: object = None  # rebind-ok: tracked for cleanup
         try:
-            async for item in _areported(attempt, _achunks_with_first(model_response, first_chunk), _chat_total_tokens):
+            async for item in _areported(
+                attempt, _achunks_with_first(model_response, first_chunk), _chat_total_tokens, io_usage=_chat_io_usage
+            ):
                 yield item
         except (MidStreamFallbackError, litellm_exceptions.ContextWindowExceededError) as stream_error:
             e: Final = (
@@ -1614,7 +1662,7 @@ def wrap_anthropic_stream(
         buffered: tuple[bytes, ...] = ()  # rebind-ok: flushed once committed or on decline
         content_seen = False  # rebind-ok: set at the first chunk past message_start and pings
         try:
-            async for chunk in _areported(attempt, reads, usage.total_tokens, usage.observe):
+            async for chunk in _areported(attempt, reads, usage.total_tokens, usage.observe, io_usage=usage.io_usage):
                 if _goes_out_live_while_held(chunk, not has_generated_content, sends_message_start_live, not buffered):
                     message_start_sent = message_start_sent or _opens_message_start(chunk)
                     wrapper.note_client_message_start(chunk)
@@ -2172,6 +2220,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                 attempt,
                 cast("AsyncIterator[object]", source_iterator),  # cast-ok: an async stream
                 lambda last: _responses_total_tokens(last, source_iterator),
+                io_usage=lambda last: _responses_io_usage(last, source_iterator),
             ):
                 if not response_id_exposed and background_stream_can_release(item):
                     response_id_exposed = True
@@ -2530,7 +2579,7 @@ def _reported_text_completion_stream(attempt: StreamAttempt, response: object) -
     attempt.take_outcome()
     chunks: Final = cast("AsyncIterable[object]", response.completion_stream)  # cast-ok: an untyped attribute
     response.completion_stream = _areported(  # rebind-ok: the stream's own iterator, wrapped
-        attempt, chunks, _chat_total_tokens, fails_before_first_item=False
+        attempt, chunks, _chat_total_tokens, fails_before_first_item=False, io_usage=_chat_io_usage
     )
     return response
 

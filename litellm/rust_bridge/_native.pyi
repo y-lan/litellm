@@ -3401,6 +3401,10 @@ class RouterCoreHandle:
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
     ) -> RouterCall[_SuccessReportSteps]: ...
+    # Settle the io token reservation a deferred stream's attempt carried, driven like `report_success`.
+    def settle_io(
+        self, reservation: Mapping[str, object], io_usage: tuple[int, int] | None = None
+    ) -> RouterCall[_SuccessReportSteps]: ...
     # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
     def count_success(
         self, id: str, callbacks: Mapping[str, bool] | None = None

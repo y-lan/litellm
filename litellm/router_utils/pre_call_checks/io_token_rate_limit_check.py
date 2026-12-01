@@ -809,6 +809,16 @@ def io_token_facts(deployment: Mapping[str, object], request: Mapping[str, objec
     return _io_token_facts(deployment, request, estimate_input_tokens(request, model=tokenizer_model))
 
 
+def usage_io_split(usage: object) -> tuple[int, int] | None:
+    """The input (less prompt-cache reads) and output tokens a usage object reports, ``None`` when it
+    has no input/output split."""
+    shaped: Final = _openai_shaped_usage(usage)
+    if not _usage_is_present(shaped):
+        return None
+    prompt_tokens, completion_tokens, cached_tokens = _get_usage_tokens(shaped)
+    return max(0, prompt_tokens - cached_tokens), completion_tokens
+
+
 def response_io_usage(response_obj: object) -> tuple[int, int] | None:
     """The input (less prompt-cache reads) and output tokens a response used, ``None`` when its usage
     has no input/output split."""
