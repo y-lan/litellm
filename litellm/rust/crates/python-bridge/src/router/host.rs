@@ -25,8 +25,13 @@ use litellm_router_core::{
     Deployment, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
     Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
     SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
-    build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
-    model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
+    build::BuiltDeployment,
+    health::CooldownValue,
+    host::ModelInfoLookup,
+    host::{IoTokenFacts, IoUsage},
+    model_info::MergedModelInfo,
+    precall::PreCallFacts,
+    shape::AttemptShape,
 };
 use pyo3::{PyResult, Python, types::PyAnyMethods};
 use serde_json::{Map, Value};
@@ -92,6 +97,9 @@ pub(crate) enum Stage {
     OverrideCheck(String),
     /// The routing plugins: run them when `run`, then return the candidate models they left.
     RoutingPlugins { run: bool },
+    /// The `itpm`/`otpm` facts of an attempt on the one candidate (`IoTokenFacts`), or `None`
+    /// when the host reserves nothing for it.
+    IoTokens,
     /// The host's `CustomLogger` deployment filters: return the ids that remain, or a failure.
     /// They read the ids this request already failed on, as Python's request kwargs carry them.
     CallbackFilters {
@@ -293,6 +301,9 @@ pub(crate) enum HostCall {
         shape: AttemptShape,
         refused_ids: Vec<String>,
         provider_refused_window: bool,
+        /// What the attempt reserved from its deployment's io token windows, which the host
+        /// hands back itself when the attempt is cancelled.
+        io_reservation: Option<Box<Value>>,
     },
     Sleep {
         seconds: f64,
@@ -377,6 +388,7 @@ pub(crate) enum HostCallResponse {
         blocked: Option<Blocked>,
         deferred: bool,
         tracks_usage: Option<bool>,
+        io_usage: Option<IoUsage>,
     },
     Slept,
     AllowFallback(bool),
@@ -390,6 +402,8 @@ pub(crate) enum HostCallResponse {
     PreRoute(Option<PreRouted>),
     /// The facts a `pre_call` select step asked for.
     PreCall(PreCallFacts),
+    /// The facts an `io_tokens` select step asked for.
+    IoTokens(Option<IoTokenFacts>),
     /// The candidate models a `routing_plugins` select step reported.
     Models(Option<Vec<String>>),
     /// The ids a `callback_filters` select step left with the one a filter prefers, or the error
@@ -420,6 +434,7 @@ impl HostCallResponse {
             Self::Select(_)
             | Self::Positions(_)
             | Self::PreCall(_)
+            | Self::IoTokens(_)
             | Self::Models(_)
             | Self::Filtered(_) => StepKind::Select,
             Self::PreRoute(_) => StepKind::PreRoute,
@@ -938,15 +953,21 @@ impl RouterHost for PythonRouterHost {
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            io_reservation: attempt
+                .io_reservation
+                .as_ref()
+                .and_then(|reservation| serde_json::to_value(reservation).ok())
+                .map(Box::new),
         };
-        let (result, blocked, deferred, tracks_usage) = match call_host(call).await {
-            HostCallResponse::Attempt(result) => (result, None, false, None),
+        let (result, blocked, deferred, tracks_usage, io_usage) = match call_host(call).await {
+            HostCallResponse::Attempt(result) => (result, None, false, None, None),
             HostCallResponse::Served {
                 total_tokens,
                 blocked,
                 deferred,
                 tracks_usage,
-            } => (Ok(total_tokens), blocked, deferred, tracks_usage),
+                io_usage,
+            } => (Ok(total_tokens), blocked, deferred, tracks_usage, io_usage),
             _ => unreachable!("{CHECKED}"),
         };
         result
@@ -954,6 +975,7 @@ impl RouterHost for PythonRouterHost {
                 blocked,
                 deferred,
                 tracks_usage,
+                io_usage,
                 ..Served::new((), total_tokens)
             })
             .map_err(|facts| AttemptFailure::Failed { facts, raised: () })
@@ -1051,6 +1073,22 @@ impl RouterHost for PythonRouterHost {
             unreachable!("{CHECKED}");
         };
         Ok(models.into_iter().flatten().next())
+    }
+
+    async fn io_token_facts(&self, attempt: &Attempt) -> Result<Option<IoTokenFacts>, Error> {
+        let call = HostCall::Select {
+            stage: Stage::IoTokens,
+            pool: Vec::new(),
+            model_group: attempt.model_group.clone(),
+            name: attempt.name.clone(),
+            scope: "default",
+            group: None,
+            candidates: vec![attempt.deployment.id.clone()],
+        };
+        let HostCallResponse::IoTokens(facts) = answered(call_host(call).await)? else {
+            unreachable!("{CHECKED}");
+        };
+        Ok(facts)
     }
 
     async fn pre_call_facts(

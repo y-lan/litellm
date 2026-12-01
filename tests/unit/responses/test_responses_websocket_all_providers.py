@@ -54,6 +54,7 @@ from litellm.router_python_host import PythonHost
 from litellm.types.utils import GenericStreamingChunk
 
 if TYPE_CHECKING:
+    from litellm import Router
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.responses.streaming_iterator import ResponsesWsTurnAdmission
     from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
@@ -2504,19 +2505,46 @@ def _itpm_used_on(usage: RouterUsageStore, minutes: tuple[str, ...]) -> None:
         )
 
 
-async def _http_itpm_refusal(usage: RouterUsageStore, request_input: str) -> str:
-    from litellm.exceptions import RateLimitError
-    from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
-        async_io_token_pre_call_check,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped deployment dict
-        set_io_token_rate_limit_request_kwargs,
+def _io_router(usage: RouterUsageStore) -> "Router":
+    """``ws-io`` at 350 input tokens a minute, counting in ``usage``."""
+    from litellm import Router
+    from litellm.router import router_arguments
+    from litellm.router_config import build_router_config
+
+    return Router.from_config(
+        build_router_config(
+            router_arguments(
+                model_list=[
+                    {
+                        "model_name": "ws-io",
+                        "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "sk-fake", "itpm": 350},
+                        "model_info": {"id": "ws-dep"},
+                    }
+                ],
+                optional_pre_call_checks=["enforce_model_rate_limits"],
+            )
+        ),
+        _HostCountingIn(usage),
     )
 
-    set_io_token_rate_limit_request_kwargs(
-        {"input": request_input, "metadata": {}}, opens_responses_socket=False, metadata_channel="metadata"
-    )
-    with pytest.raises(RateLimitError) as refusal:
-        await async_io_token_pre_call_check(usage, dict(_ITPM_350_DEPLOYMENT))
-    return str(refusal.value)
+
+async def _http_itpm_refusal(usage: RouterUsageStore, request_input: str) -> str:
+    """What an HTTP Responses request with ``request_input`` is refused with this minute, once ``usage``
+    holds the input the turn tests start from, less the router's note on the fallbacks it tried."""
+    from datetime import datetime, timedelta, timezone
+
+    from litellm.exceptions import RateLimitError
+    from litellm.litellm_core_utils.routing_common_utils import ROUTER_OUTCOME_LEAD
+
+    now: Final = datetime.now(timezone.utc)
+    _itpm_used_on(usage, (now.strftime("%H-%M"), (now + timedelta(minutes=1)).strftime("%H-%M")))
+    router: Final = _io_router(usage)
+    try:
+        with pytest.raises(RateLimitError) as refusal:
+            await router.aresponses(model="ws-io", input=request_input)
+    finally:
+        router.discard()
+    return str(refusal.value).partition(ROUTER_OUTCOME_LEAD)[0]
 
 
 class _HostCountingIn(PythonHost):
@@ -3070,31 +3098,16 @@ class TestWebSocketTurnAdmission:
         from datetime import timedelta
         from unittest.mock import patch
 
-        from litellm import Router
-        from litellm.router import router_arguments
-        from litellm.router_config import build_router_config
         from litellm.utils import get_utc_datetime
 
         monkeypatch.setenv("LITELLM_RUST", "false")
         usage: Final = _memory_usage()
-        router: Final = Router.from_config(
-            build_router_config(
-                router_arguments(
-                    model_list=[
-                        {
-                            "model_name": "ws-io",
-                            "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "sk-fake", "itpm": 350},
-                            "model_info": {"id": "ws-dep"},
-                        }
-                    ],
-                    optional_pre_call_checks=["enforce_model_rate_limits"],
-                )
-            ),
-            _HostCountingIn(usage),
-        )
+        router: Final = _io_router(usage)
         now: Final = get_utc_datetime()
         _itpm_used_on(usage, (now.strftime("%H-%M"), (now + timedelta(minutes=1)).strftime("%H-%M")))
-        http_refusal: Final = await asyncio.create_task(_http_itpm_refusal(usage, _INPUT_PAST_THE_ITPM_HEADROOM))
+        http_refusal: Final = await asyncio.create_task(
+            _http_itpm_refusal(_memory_usage(), _INPUT_PAST_THE_ITPM_HEADROOM)
+        )
         provider: Final = _SilentProviderResponsesSocket()
         client: Final = _ClientSocket(later_turn)
         first, _, _ = _turn_frames()
@@ -3115,7 +3128,9 @@ class TestWebSocketTurnAdmission:
         _turns_finish_at(monkeypatch, _OPENED_AT)
         usage: Final = _memory_usage()
         _itpm_used_on(usage, ("12-34", "12-35"))
-        http_refusal: Final = await asyncio.create_task(_http_itpm_refusal(usage, _INPUT_PAST_THE_ITPM_HEADROOM))
+        http_refusal: Final = await asyncio.create_task(
+            _http_itpm_refusal(_memory_usage(), _INPUT_PAST_THE_ITPM_HEADROOM)
+        )
         first, _, _ = _turn_frames()
 
         websocket: Final = await _run_managed_relay(

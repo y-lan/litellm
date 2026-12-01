@@ -1,5 +1,6 @@
-//! `enforce_model_rate_limits`: an attempt on a deployment past its declared `tpm`, `rpm`, `tpd`
-//! or `rpd` is refused, on the counters in the router's cache.
+//! `enforce_model_rate_limits`: an attempt on a deployment past its declared `tpm`, `rpm`, `tpd`,
+//! `rpd`, `itpm` or `otpm` is refused, on the counters in the router's cache. `io_token_limits`
+//! holds the `itpm`/`otpm` half.
 
 use std::{
     collections::HashSet,
@@ -20,6 +21,11 @@ use crate::{
 };
 
 use super::Settled;
+use crate::host::{IoTokenFacts, IoUsage};
+
+mod io_token_limits;
+
+pub use io_token_limits::{IoReservation, Taken};
 
 /// `RoutingArgs.ttl` and `RoutingArgs.daily_ttl`.
 const MINUTE: Duration = Duration::from_secs(60);
@@ -140,7 +146,7 @@ impl Limits {
 }
 
 /// A count as Python prints the `int` it is.
-fn whole(value: f64) -> String {
+pub(crate) fn whole(value: f64) -> String {
     match value.fract() == 0.0 && value.abs() < 1e15 {
         true => format!("{}", value as i64),
         false => value.to_string(),
@@ -204,23 +210,58 @@ impl Warned {
 }
 
 /// The request windows an admitted attempt was counted in.
-pub(crate) type Charged = Vec<(LimitCounter, Duration)>;
+type Charged = Vec<(LimitCounter, Duration)>;
 
-/// The `admit` stage: the deployment's token windows must have room, then its request windows count
-/// this request in one round trip, refunded when that goes past a limit. A cache that fails lets
-/// the request through.
+/// What admitting an attempt took from the deployment's windows.
+#[derive(Debug, Default)]
+pub(crate) struct Admitted {
+    charged: Charged,
+    pub(crate) io: Option<IoReservation>,
+}
+
+/// Whether an attempt on `deployment` reserves from its `itpm`/`otpm` windows.
+pub(crate) fn reserves_io_tokens(deployment: &Deployment) -> bool {
+    deployment.has_io_token_limits()
+}
+
+/// The `admit` stage: the attempt reserves its io tokens, then passes the deployment's
+/// `tpm`/`rpm`/`tpd`/`rpd` windows. A refusal hands back what the attempt reserved.
 pub(crate) async fn admit(
     cache: &impl RouterCache,
     deployment: &Deployment,
     warned: &Warned,
+    io_facts: Option<&IoTokenFacts>,
     now: SystemTime,
-) -> Result<Charged, Error> {
+) -> Result<Admitted, Error> {
     if warned.first_time(deployment) {
         tracing::warn!(
             "Deployment '{}' configures itpm/otpm alongside tpm/rpm; both limit types are enforced on this deployment",
             deployment.id
         );
     }
+    let io = match io_facts {
+        Some(facts) => io_token_limits::reserve(cache, deployment, facts, now).await?,
+        None => None,
+    };
+    match admit_windows(cache, deployment, now).await {
+        Ok(charged) => Ok(Admitted { charged, io }),
+        Err(refusal) => {
+            if let Some(reservation) = &io {
+                io_token_limits::settle(cache, reservation, Some(IoUsage::default()), now).await;
+            }
+            Err(refusal)
+        }
+    }
+}
+
+/// The deployment's token windows must have room, then its request windows count this request in
+/// one round trip, refunded when that goes past a limit. A cache that fails lets the request
+/// through.
+async fn admit_windows(
+    cache: &impl RouterCache,
+    deployment: &Deployment,
+    now: SystemTime,
+) -> Result<Charged, Error> {
     let Windows { tokens, requests } = Limits::of(deployment).windows(now);
     for window in &tokens {
         let Some(limit) = window.limit else {
@@ -284,15 +325,33 @@ async fn refund(cache: &impl RouterCache, charged: &Charged) {
     }
 }
 
-/// The `settle` stage: logged tokens count against the deployment's token windows, and an attempt
-/// that never reached the provider hands back the requests it was counted in.
+/// The `settle` stage: logged tokens count against the deployment's token windows, an attempt
+/// settles its io token reservation on the tokens it used, and one that never reached the
+/// provider hands back everything it took.
 pub(crate) async fn settle(cache: &impl RouterCache, settled: &Settled<'_>, now: SystemTime) {
     match settled {
         Settled::Logged {
             deployment,
             total_tokens,
         } => count_tokens(cache, deployment, *total_tokens, now).await,
-        Settled::Unsent(admitted) => refund(cache, &admitted.rate_limited).await,
+        Settled::Unsent(admitted) => {
+            refund(cache, &admitted.rate_limited.charged).await;
+            settle_io(cache, &admitted.rate_limited, Some(IoUsage::default()), now).await;
+        }
+        Settled::Ended { admitted, used } => {
+            settle_io(cache, &admitted.rate_limited, *used, now).await;
+        }
+    }
+}
+
+async fn settle_io(
+    cache: &impl RouterCache,
+    admitted: &Admitted,
+    used: Option<IoUsage>,
+    now: SystemTime,
+) {
+    if let Some(reservation) = &admitted.io {
+        io_token_limits::settle(cache, reservation, used, now).await;
     }
 }
 

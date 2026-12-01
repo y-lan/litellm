@@ -8,9 +8,9 @@ use std::{
 };
 
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, CallbackFiltered, Deployment, Error, FailureKind,
-    FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter, LimitKind, Op,
-    Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
+    Answered, Attempt, AttemptError, AttemptFailure, CallbackFiltered, Deployment, Error,
+    FailureKind, FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter,
+    LimitKind, Op, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
     RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse, RoutingContext,
     SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
     call::{StreamOrigin, Unanswered},
@@ -1490,7 +1490,10 @@ async fn a_failed_attempt_on_a_billed_answer_counts_its_tokens_with_its_request(
     .unwrap();
     let mut failure = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
     failure.uncounted_request = uncounted_request;
-    failure.answered_tokens = 1110;
+    failure.answered = Some(Box::new(Answered {
+        tokens: 1110,
+        ..Answered::default()
+    }));
     let host = Arc::new(ScriptedHost::failing("primary", vec![failure]));
     let router = router(config, json!({"num_retries": 0}), host.clone());
     let _ = router.call(Op::from("aimage_generation"), request()).await;
@@ -5690,7 +5693,10 @@ async fn a_deployment_past_a_declared_limit_is_refused_without_an_attempt_or_a_r
 #[tokio::test]
 async fn a_billed_failure_counts_its_tokens_against_the_token_windows() {
     let mut billed = AttemptError::new(FailureKind::ContentPolicyViolation, Some(400));
-    billed.answered_tokens = 1110;
+    billed.answered = Some(Box::new(Answered {
+        tokens: 1110,
+        ..Answered::default()
+    }));
     let host = Arc::new(ScriptedHost::failing("primary", vec![billed]));
     let router = rate_limiting(json!({"tpm": 1000, "tpd": 5000}), true, host.clone());
 

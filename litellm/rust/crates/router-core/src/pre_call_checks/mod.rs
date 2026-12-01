@@ -8,12 +8,19 @@
 
 mod enforce_model_rate_limits;
 
+pub use enforce_model_rate_limits::{IoReservation, Taken};
+
 use std::{sync::Arc, time::SystemTime};
 
 use litellm_router_types::OptionalPreCallCheck;
 use serde::Deserialize;
 
-use crate::{cache::RouterCache, error::Error, registry::Deployment};
+use crate::{
+    cache::RouterCache,
+    error::Error,
+    host::{IoTokenFacts, IoUsage},
+    registry::Deployment,
+};
 
 /// The `optional_pre_call_checks` entries the core runs itself, in the order listed.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -26,7 +33,15 @@ pub struct PreCallChecks {
 /// What admitting an attempt took, which its `settle` stage settles.
 #[derive(Debug, Default)]
 pub(crate) struct Admitted {
-    rate_limited: enforce_model_rate_limits::Charged,
+    rate_limited: enforce_model_rate_limits::Admitted,
+}
+
+impl Admitted {
+    /// The `itpm`/`otpm` reservation the attempt holds, which a host whose attempt is cancelled
+    /// hands back itself.
+    pub(crate) fn io_reservation(&self) -> Option<&IoReservation> {
+        self.rate_limited.io.as_ref()
+    }
 }
 
 /// What an attempt's `settle` stage settles.
@@ -39,6 +54,12 @@ pub(crate) enum Settled<'a> {
     },
     /// An attempt that never reached the provider: everything admitting it took goes back.
     Unsent(&'a Admitted),
+    /// An attempt that reached the provider, on the tokens it `used`: `None` when the host read
+    /// none, which keeps what it reserved.
+    Ended {
+        admitted: &'a Admitted,
+        used: Option<IoUsage>,
+    },
 }
 
 /// Whether the core has stages for `check`. A host runs the ones it does not.
@@ -75,11 +96,24 @@ impl PreCallChecks {
         }
     }
 
-    /// `async_pre_call_check` on the picked deployment. The first refusal ends the attempt.
+    /// Whether an attempt on `deployment` reserves from its `itpm`/`otpm` windows, and so needs
+    /// the host's [`IoTokenFacts`].
+    pub(crate) fn reserves_io_tokens(&self, deployment: &Deployment) -> bool {
+        self.listed.iter().any(|check| match check {
+            OptionalPreCallCheck::EnforceModelRateLimits => {
+                enforce_model_rate_limits::reserves_io_tokens(deployment)
+            }
+            _ => false,
+        })
+    }
+
+    /// `async_pre_call_check` on the picked deployment. The first refusal ends the attempt, and
+    /// hands back what the checks before it took.
     pub(crate) async fn admit(
         &self,
         cache: &impl RouterCache,
         deployment: &Deployment,
+        io_facts: Option<&IoTokenFacts>,
         now: SystemTime,
     ) -> Result<Admitted, Error> {
         let mut admitted = Admitted::default();
@@ -87,9 +121,21 @@ impl PreCallChecks {
             #[expect(clippy::single_match, reason = "one arm per check with an admit stage")]
             match check {
                 OptionalPreCallCheck::EnforceModelRateLimits => {
-                    admitted.rate_limited =
-                        enforce_model_rate_limits::admit(cache, deployment, &self.rate_limits, now)
-                            .await?;
+                    match enforce_model_rate_limits::admit(
+                        cache,
+                        deployment,
+                        &self.rate_limits,
+                        io_facts,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(rate_limited) => admitted.rate_limited = rate_limited,
+                        Err(refusal) => {
+                            self.settle(cache, Settled::Unsent(&admitted), now).await;
+                            return Err(refusal);
+                        }
+                    }
                 }
                 _ => {}
             }

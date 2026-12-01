@@ -17,10 +17,11 @@ use litellm_error::Report;
 use litellm_host_python::{from_py_argument, json_loads, to_py};
 use litellm_router_core::lookup::{ListScope, Lookup, Row};
 use litellm_router_core::{
-    AttemptError, Blocked, BuildPath, Built, Deployment, DeploymentSpec, Error, FailureKind,
-    FailureReport, Op, OutcomeCallbacks, PreRouted, Provided, RetryCause, Router, RouterEvent,
-    SecretAt, SuccessReport, UsageWindow,
+    Answered, AttemptError, Blocked, BuildPath, Built, Deployment, DeploymentSpec, Error,
+    FailureKind, FailureReport, Op, OutcomeCallbacks, PreRouted, Provided, RetryCause, Router,
+    RouterEvent, SecretAt, SuccessReport, UsageWindow,
     build::Install,
+    host::IoUsage,
     registry::{DeploymentFilter, ResolveKind, ResolveScope},
     strategy::routing_context,
 };
@@ -1165,6 +1166,18 @@ fn host_call_response(
                 .map_err(|error| PyValueError::new_err(format!("bad pre-call facts: {error}")))
         }
         HostCall::Select {
+            stage: Stage::IoTokens,
+            ..
+        } => {
+            let facts: Value = match outcome {
+                Some(outcome) if !outcome.is_none() => from_py_argument(&outcome)?,
+                _ => Value::Null,
+            };
+            serde_json::from_value(facts)
+                .map(HostCallResponse::IoTokens)
+                .map_err(|error| PyValueError::new_err(format!("bad io token facts: {error}")))
+        }
+        HostCall::Select {
             stage: Stage::RoutingPlugins { .. } | Stage::ProviderRequest,
             ..
         } => {
@@ -1228,13 +1241,20 @@ fn host_call_response(
                 .map(|flag| flag.extract::<Option<bool>>())
                 .transpose()?
                 .flatten();
+            let io_usage = io_usage(outcome, "io_usage")?;
             attempt_outcome(outcome).map(|result| match result {
-                Ok(total_tokens) if blocked.is_some() || deferred || tracks_usage.is_some() => {
+                Ok(total_tokens)
+                    if blocked.is_some()
+                        || deferred
+                        || tracks_usage.is_some()
+                        || io_usage.is_some() =>
+                {
                     HostCallResponse::Served {
                         total_tokens,
                         blocked,
                         deferred,
                         tracks_usage,
+                        io_usage,
                     }
                 }
                 result => HostCallResponse::Attempt(result),
@@ -1369,8 +1389,19 @@ fn tokens_key(window: UsageWindow) -> String {
     .key()
 }
 
-/// `{"ok": True, "total_tokens": int}` (an attempt's may add `"blocked": str`, `"deferred": bool`
-/// and `"tracks_usage": bool`) or `{"ok": False, "kind": str, "status": int | None,
+/// An `[input, output]` token pair under `key`, `None` when absent.
+fn io_usage(outcome: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<IoUsage>> {
+    match outcome.get_item(key)? {
+        Some(value) if !value.is_none() => {
+            let (input, output): (u32, u32) = value.extract()?;
+            Ok(Some(IoUsage { input, output }))
+        }
+        Some(_) | None => Ok(None),
+    }
+}
+
+/// `{"ok": True, "total_tokens": int}` (an attempt's may add `"blocked": str`, `"deferred": bool`,
+/// `"tracks_usage": bool` and `"io_usage": [int, int]`) or `{"ok": False, "kind": str, "status": int | None,
 /// "retry_after": float | None, "num_retries": int | None, "detail": str | None,
 /// "outside_deployment": bool, "caller_scoped": bool, "status_absent": bool,
 /// "uncounted_request": bool, "answered_tokens": int}`.
@@ -1412,7 +1443,14 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.outside_deployment = item::<bool>(outcome, "outside_deployment")?.unwrap_or(false);
     failure.status_absent = item::<bool>(outcome, "status_absent")?.unwrap_or(false);
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
-    failure.answered_tokens = item::<u32>(outcome, "answered_tokens")?.unwrap_or(0);
+    let answered_tokens = item::<u32>(outcome, "answered_tokens")?.unwrap_or(0);
+    let answered_io = io_usage(outcome, "answered_io")?;
+    failure.answered = (answered_tokens > 0 || answered_io.is_some()).then(|| {
+        Box::new(Answered {
+            tokens: answered_tokens,
+            io: answered_io.unwrap_or_default(),
+        })
+    });
     failure.unsent = item::<bool>(outcome, "unsent")?.unwrap_or(false);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
     failure.classes = item::<Vec<String>>(outcome, "classes")?
@@ -1788,7 +1826,12 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             shape,
             refused_ids,
             provider_refused_window,
+            io_reservation,
         } => {
+            dict.set_item(
+                "io_reservation",
+                io_reservation.map(|r| to_py(py, &r)).transpose()?,
+            )?;
             dict.set_item("shape", AttemptShape::from(shape))?;
             dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
             dict.set_item("provider_refused_window", provider_refused_window)?;
@@ -1834,6 +1877,7 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
                 }
                 Stage::Tags => ("tags", None),
                 Stage::PreCall => ("pre_call", None),
+                Stage::IoTokens => ("io_tokens", None),
                 Stage::TextOnly => ("text_only", None),
                 Stage::RouteIncapable { handler } => {
                     dict.set_item("handler", handler)?;
