@@ -1,7 +1,7 @@
 //! The catalog-only `get_model_info` lookup: `_look_up_model_info` with `catalog_only=True` in `litellm/utils.py`, up
 //! to the row it found, and `mapped_model_fill_missing` for a caller that reads that row's fields
 
-use super::{MODEL_INFO_ORDER, Spellings, Through, provider_matches};
+use super::{MODEL_INFO_ORDER, Spellings, provider_matches};
 use crate::FieldValue;
 use indexmap::IndexMap;
 
@@ -96,10 +96,10 @@ pub fn model_info_of<V: FieldValue, S: CatalogSource<V>>(
     });
     let renamed = source.renamed_model(model, provider)?;
     let model = renamed.as_deref().unwrap_or(model);
-    let (names, provider) = potential_names(
+    let (names, provider) = Spellings::read(
         model,
         provider.or_else(|| authenticating_provider(model)),
-        source,
+        |model| source.inferred_provider(model),
     )?;
     let order = names.in_order(&MODEL_INFO_ORDER);
     if let Some((key, row)) = first_registered_match(&order, provider.as_deref(), source)? {
@@ -136,25 +136,6 @@ pub fn filled_fields<V: FieldValue, S: CatalogSource<V>>(
 fn authenticating_provider(model: &str) -> Option<&str> {
     let (prefix, _) = model.split_once('/')?;
     AUTHENTICATING_PROVIDERS.contains(&prefix).then_some(prefix)
-}
-
-/// `get_potential_model_names`, with the provider it read the names through
-fn potential_names<V, S: CatalogSource<V>>(
-    model: &str,
-    provider: Option<&str>,
-    source: &S,
-) -> Result<(Spellings, Option<String>), S::Error> {
-    if let Some(provider) = provider {
-        return Ok((
-            Spellings::of(model, Through::Named(provider)),
-            Some(provider.to_owned()),
-        ));
-    }
-    let inferred = source.inferred_provider(model)?;
-    Ok((
-        Spellings::of(model, Through::Inferred(inferred.as_ref())),
-        inferred.map(|inferred| inferred.provider),
-    ))
 }
 
 /// `_first_registered_match`: the first name that is a key whose row's provider matches

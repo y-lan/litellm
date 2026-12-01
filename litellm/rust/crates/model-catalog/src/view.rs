@@ -54,6 +54,7 @@ pub trait FieldValue: Clone {
 pub trait HostValue: FieldValue {
     /// Python's `bool(value)`
     fn truthy(&self) -> bool;
+    fn is_none(&self) -> bool;
     /// The value when it is a `bool`
     fn as_bool(&self) -> Option<bool>;
 }
@@ -67,6 +68,10 @@ impl FieldValue for Value {
 impl HostValue for Value {
     fn truthy(&self) -> bool {
         json_truthy(self)
+    }
+
+    fn is_none(&self) -> bool {
+        self.is_null()
     }
 
     fn as_bool(&self) -> Option<bool> {
