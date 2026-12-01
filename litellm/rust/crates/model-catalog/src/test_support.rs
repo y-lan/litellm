@@ -123,3 +123,17 @@ pub(crate) fn names(providers: &[&str]) -> KnownNames {
         renamed_models: HashSet::new(),
     }
 }
+
+/// A table of `rows`, each a JSON object, with nothing registered on them
+pub(crate) fn json_table(rows: &[(&str, serde_json::Value)]) -> Store<TestRows> {
+    Store::new(TestRows(
+        rows.iter()
+            .map(|(key, fields)| {
+                let serde_json::Value::Object(fields) = fields.clone() else {
+                    panic!("a row is an object")
+                };
+                ((*key).to_owned(), TestRow::new(fields, BTreeSet::new()))
+            })
+            .collect(),
+    ))
+}

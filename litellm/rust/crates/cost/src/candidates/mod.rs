@@ -115,14 +115,6 @@ pub enum Registration {
     CacheRatesOnly,
 }
 
-/// The names `get_model_info` derives from a model that the Bedrock registration walk reads
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NameForms {
-    pub combined_model_name: Option<String>,
-    pub split_model: Option<String>,
-    pub stripped_model_name: Option<String>,
-}
-
 /// What the candidate walk asks of a host's catalog
 pub trait CandidateTable {
     /// The table has exactly `key`, as `key in litellm.model_cost`
@@ -133,7 +125,8 @@ pub trait CandidateTable {
     fn prices_anything(&self, key: &str) -> bool;
     /// What `register_model` wrote onto the row under exactly `key`
     fn registration(&self, key: &str) -> Registration;
-    fn name_forms(&self, model: &str, provider: &str) -> NameForms;
+    /// The keys `runtime_model_cost_registrations(model, provider)` reads `register_model` prices from, in its order
+    fn registration_keys(&self, model: &str, provider: &str) -> Vec<String>;
     /// `model` names a provider, as `LlmProvidersSet` holds it
     fn is_provider(&self, name: &str) -> bool;
     /// `get_model_info` renames `name` before its lookup
@@ -521,16 +514,9 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
     /// `register_model` fields price anything, which Python bills whatever the candidate. A registration that writes
     /// only cache rates is deferred, since Python's server-derived cache field list is not ported
     fn bedrock_registration(&self, model: &str) -> Result<Option<String>, RustRefusal> {
-        let forms = self.table.name_forms(model, "bedrock");
-        let split = forms.split_model.as_deref().unwrap_or(model);
-        let keys = [
-            model.to_owned(),
-            forms.combined_model_name.clone().unwrap_or_default(),
-            format!("bedrock/{split}"),
-            split.to_owned(),
-            forms.stripped_model_name.clone().unwrap_or_default(),
-        ];
-        keys.into_iter()
+        self.table
+            .registration_keys(model, "bedrock")
+            .into_iter()
             .find_map(|key| match self.table.registration(&key) {
                 Registration::Priced => Some(Ok(key)),
                 Registration::CacheRatesOnly => Some(Err(RustRefusal::BedrockPricing)),
