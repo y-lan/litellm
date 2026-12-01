@@ -60,7 +60,6 @@ from litellm.router_utils.pre_call_checks.deployment_affinity_check import (
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import IOTokenRateLimitCheck
-from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
     PromptCachingDeploymentCheck,
     new_responses_pins_in_flight,
@@ -96,7 +95,7 @@ _AFFINITY_CHECKS: Final = (
 # `_RUNTIME_TOGGLEABLE_PRE_CALL_CHECKS`: the checks a runtime list drops when it leaves them out.
 _RUNTIME_TOGGLEABLE: Final[Mapping[str, tuple[type[CustomLogger], ...]]] = {
     "prompt_caching": (PromptCachingDeploymentCheck,),
-    "enforce_model_rate_limits": (IOTokenRateLimitCheck, ModelRateLimitingCheck),
+    "enforce_model_rate_limits": (IOTokenRateLimitCheck,),
     "encrypted_content_affinity": (EncryptedContentAffinityCheck,),
 }
 
@@ -144,8 +143,10 @@ class OptionalChecks:
         ctx: object,
         arguments: Mapping[str, object],
         strategy_of: Callable[[str, Mapping[str, object]], tuple[str | None, object]],
+        enforce_model_rate_limits: Callable[[bool], None],
     ) -> None:
         self._owner: Final = owner
+        self._enforce_model_rate_limits: Final = enforce_model_rate_limits
         self._strategy_of: Final = strategy_of
         self._host: Final = host
         self._cache: Final = cache
@@ -357,7 +358,7 @@ class OptionalChecks:
                 continue
             if name == "enforce_model_rate_limits":
                 self._own_once(IOTokenRateLimitCheck(usage=self._usage))
-                self._own_once(ModelRateLimitingCheck(usage=self._usage))
+                self._enforce_model_rate_limits(True)
                 continue
             callback: CustomLogger | None = None
             if name == "prompt_caching":
@@ -394,6 +395,8 @@ class OptionalChecks:
             if name not in requested:
                 for callback_cls in callback_classes:
                     self._remove_of_type(callback_cls)
+        if "enforce_model_rate_limits" not in requested:
+            self._enforce_model_rate_limits(False)
         self.add(listed)
 
     def _remove_of_type(self, callback_cls: type[CustomLogger]) -> None:

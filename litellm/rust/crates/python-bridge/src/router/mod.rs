@@ -50,6 +50,9 @@ enum ErrorKind {
     NoHealthyDeployments,
     #[strum(serialize = "attempt")]
     Attempt,
+    /// `enforce_model_rate_limits` refused the deployment.
+    #[strum(serialize = "rate_limited")]
+    RateLimited,
     #[strum(serialize = "cache")]
     Cache,
     #[strum(serialize = "retired")]
@@ -100,6 +103,7 @@ impl From<&Error> for ErrorKind {
             Error::Config(_) => Self::Config,
             Error::UnknownModel { .. } => Self::UnknownModel,
             Error::NoHealthyDeployments { .. } => Self::NoHealthyDeployments,
+            Error::Attempt { .. } if error.refused().is_some() => Self::RateLimited,
             Error::Attempt { .. } | Error::Refused(_) => Self::Attempt,
             Error::Cache(_) => Self::Cache,
             Error::Retired => Self::Retired,
@@ -1313,7 +1317,10 @@ fn cache_outcome(op: CacheOp, outcome: Option<Bound<'_, PyAny>>) -> PyResult<Cac
     let outcome = outcome.filter(|outcome| !outcome.is_none());
     let json = |value: Option<Value>| value.filter(|value| !value.is_null());
     match op {
-        CacheOp::HealthStates => outcome
+        CacheOp::HealthStates
+        | CacheOp::LimitUsage
+        | CacheOp::AddLimitUsage
+        | CacheOp::AddLimitUsages => outcome
             .map(|outcome| from_py_argument::<Value>(&outcome))
             .transpose()
             .map(|value| CacheOutcome::Value(json(value))),
@@ -1406,6 +1413,7 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.status_absent = item::<bool>(outcome, "status_absent")?.unwrap_or(false);
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
     failure.answered_tokens = item::<u32>(outcome, "answered_tokens")?.unwrap_or(0);
+    failure.unsent = item::<bool>(outcome, "unsent")?.unwrap_or(false);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()
@@ -1487,6 +1495,13 @@ fn error_items(dict: &Bound<'_, PyDict>, error: &Error) -> PyResult<()> {
         Error::ModelInfo { exception, detail } => {
             dict.set_item("error_exception", *exception)?;
             dict.set_item("error_detail", detail)
+        }
+        Error::Attempt { failure, .. } if let Some(refused) = error.refused() => {
+            let resets_in = refused.resets_in;
+            let retry_after = resets_in.as_secs() + u64::from(resets_in.subsec_nanos() > 0);
+            dict.set_item("error_model", &refused.deployment_id)?;
+            dict.set_item("error_detail", failure.detail.as_deref())?;
+            dict.set_item("error_retry_after", retry_after)
         }
         _ => Ok(()),
     }

@@ -758,7 +758,7 @@ def test_observe_reports_no_slack_alerting_without_an_alerting_config(make_core:
     ("checks", "expected"),
     [
         (["prompt_caching"], ["PromptCachingDeploymentCheck"]),
-        (["enforce_model_rate_limits"], ["IOTokenRateLimitCheck", "ModelRateLimitingCheck"]),
+        (["enforce_model_rate_limits"], ["IOTokenRateLimitCheck"]),
         (["deployment_affinity"], ["DeploymentAffinityCheck"]),
         (["responses_api_deployment_check"], ["DeploymentAffinityCheck"]),
         (["session_affinity"], ["DeploymentAffinityCheck"]),
@@ -767,7 +767,7 @@ def test_observe_reports_no_slack_alerting_without_an_alerting_config(make_core:
         (["prompt_caching", "prompt_caching"], ["PromptCachingDeploymentCheck"]),
         (
             ["prompt_caching", "enforce_model_rate_limits"],
-            ["PromptCachingDeploymentCheck", "IOTokenRateLimitCheck", "ModelRateLimitingCheck"],
+            ["PromptCachingDeploymentCheck", "IOTokenRateLimitCheck"],
         ),
     ],
 )
@@ -888,7 +888,6 @@ def test_add_optional_pre_call_checks_after_construction_registers_the_new_check
     assert host_callback_names(host)["callbacks"] == [
         "PromptCachingDeploymentCheck",
         "IOTokenRateLimitCheck",
-        "ModelRateLimitingCheck",
     ]
 
 
@@ -908,7 +907,7 @@ def test_runtime_optional_pre_call_checks_drop_unlisted_toggleable_checks_but_ke
     collect_other_routers()
     core: Final = _one(make_core, optional_pre_call_checks=["prompt_caching", "deployment_affinity"])
     core.apply(ChangeSet(settings={"optional_pre_call_checks": ["enforce_model_rate_limits"]}))
-    expected: Final = ["DeploymentAffinityCheck", "IOTokenRateLimitCheck", "ModelRateLimitingCheck"]
+    expected: Final = ["DeploymentAffinityCheck", "IOTokenRateLimitCheck"]
     assert [type(callback).__name__ for callback in core.optional_callbacks] == expected  # pyright: ignore[reportAttributeAccessIssue]
     assert host_callback_names(host)["callbacks"] == expected
 

@@ -17,8 +17,8 @@ use crate::{
     fallback::{FallbackKeys, FallbackTarget, Fallbacks},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
     host::{
-        Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
-        UncountedRetries,
+        Attempt, AttemptFailure, Blocked, PickError, RetryCause, RouterEvent, RouterHost,
+        RouterRequest, Served, UncountedRetries,
     },
     host_index::python_str,
     lookup::Lookup,
@@ -1491,11 +1491,23 @@ impl<H: RouterHost> Call<'_, H> {
             .await;
         let ran = match admitted {
             Err(refusal) => Err(refusal),
-            Ok(()) => self
-                .host
-                .attempt(&attempt)
-                .await
-                .map_err(|failure| self.failed(failure, Some(&deployment.id))),
+            Ok(admitted) => match self.host.attempt(&attempt).await {
+                Ok(output) => Ok(output),
+                Err(failure) => {
+                    if let AttemptFailure::Failed { facts, .. } = &failure
+                        && facts.unsent
+                    {
+                        checks
+                            .settle(
+                                self.host.cache(),
+                                Settled::Unsent(&admitted),
+                                self.core.clock.now(),
+                            )
+                            .await;
+                    }
+                    Err(self.failed(failure, Some(&deployment.id)))
+                }
+            },
         };
         match ran {
             Ok(output) => {

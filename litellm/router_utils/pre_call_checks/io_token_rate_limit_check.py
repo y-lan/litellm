@@ -1016,8 +1016,8 @@ def build_io_token_rate_limit_headers(
 
 class IOTokenRateLimitCheck(CustomLogger):
     """Reserves a deployment's itpm/otpm before each attempt and settles the reservation once the
-    attempt succeeds or fails. Registered ahead of `ModelRateLimitingCheck` under
-    `enforce_model_rate_limits`, so an attempt refused on itpm/otpm never charges a request count."""
+    attempt succeeds or fails. `enforce_model_rate_limits` registers it, and router-core enforces
+    the tpm/rpm/tpd/rpd half of that check."""
 
     def __init__(self, usage: RouterUsage, clock: Callable[[], datetime] = get_utc_datetime) -> None:
         self.usage = usage

@@ -23,6 +23,12 @@ pub struct PreCallChecks {
     rate_limits: Arc<enforce_model_rate_limits::Warned>,
 }
 
+/// What admitting an attempt took, which its `settle` stage settles.
+#[derive(Debug, Default)]
+pub(crate) struct Admitted {
+    rate_limited: enforce_model_rate_limits::Charged,
+}
+
 /// What an attempt's `settle` stage settles.
 pub(crate) enum Settled<'a> {
     /// The tokens a success used, or the ones the provider billed for an answer the attempt
@@ -31,6 +37,8 @@ pub(crate) enum Settled<'a> {
         deployment: &'a Deployment,
         total_tokens: u64,
     },
+    /// An attempt that never reached the provider: everything admitting it took goes back.
+    Unsent(&'a Admitted),
 }
 
 /// Whether the core has stages for `check`. A host runs the ones it does not.
@@ -73,18 +81,20 @@ impl PreCallChecks {
         cache: &impl RouterCache,
         deployment: &Deployment,
         now: SystemTime,
-    ) -> Result<(), Error> {
+    ) -> Result<Admitted, Error> {
+        let mut admitted = Admitted::default();
         for check in self.listed.iter() {
             #[expect(clippy::single_match, reason = "one arm per check with an admit stage")]
             match check {
                 OptionalPreCallCheck::EnforceModelRateLimits => {
-                    enforce_model_rate_limits::admit(cache, deployment, &self.rate_limits, now)
-                        .await?;
+                    admitted.rate_limited =
+                        enforce_model_rate_limits::admit(cache, deployment, &self.rate_limits, now)
+                            .await?;
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(admitted)
     }
 
     /// Each check's `settle` stage.
