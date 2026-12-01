@@ -1,6 +1,10 @@
-//! The `optional_pre_call_checks` the core runs itself, as stages of an attempt on the picked
-//! deployment. A host runs the ones [`core_runs`] leaves out, and a host that runs them all
-//! leaves [`PreCallChecks`] empty, so no check runs twice.
+//! The `optional_pre_call_checks` the core runs itself. A host runs the ones [`core_runs`] leaves
+//! out, and a host that runs them all leaves [`PreCallChecks`] empty, so no check runs twice.
+//!
+//! Each check is up to three stages, one function each in the check's own file, that
+//! [`PreCallChecks`] dispatches by `match` in config order. `admit` runs on the picked deployment
+//! and may refuse it, and `settle` runs once the attempt's outcome is known. A check lacking a
+//! stage has no arm for it.
 
 mod enforce_model_rate_limits;
 
@@ -14,7 +18,20 @@ use crate::{cache::RouterCache, error::Error, registry::Deployment};
 /// The `optional_pre_call_checks` entries the core runs itself, in the order listed.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(from = "Vec<OptionalPreCallCheck>")]
-pub struct PreCallChecks(Arc<[OptionalPreCallCheck]>);
+pub struct PreCallChecks {
+    listed: Arc<[OptionalPreCallCheck]>,
+    rate_limits: Arc<enforce_model_rate_limits::Warned>,
+}
+
+/// What an attempt's `settle` stage settles.
+pub(crate) enum Settled<'a> {
+    /// The tokens a success used, or the ones the provider billed for an answer the attempt
+    /// failed on, as their log reports them (`async_log_success_event`, `async_log_failure_event`).
+    Logged {
+        deployment: &'a Deployment,
+        total_tokens: u64,
+    },
+}
 
 /// Whether the core has stages for `check`. A host runs the ones it does not.
 pub fn core_runs(check: &OptionalPreCallCheck) -> bool {
@@ -40,13 +57,14 @@ impl From<Vec<OptionalPreCallCheck>> for PreCallChecks {
 
 impl PreCallChecks {
     pub fn of(listed: &[OptionalPreCallCheck]) -> Self {
-        Self(
-            listed
+        Self {
+            listed: listed
                 .iter()
                 .filter(|check| core_runs(check))
                 .cloned()
                 .collect(),
-        )
+            rate_limits: Arc::default(),
+        }
     }
 
     /// `async_pre_call_check` on the picked deployment. The first refusal ends the attempt.
@@ -56,14 +74,12 @@ impl PreCallChecks {
         deployment: &Deployment,
         now: SystemTime,
     ) -> Result<(), Error> {
-        for check in self.0.iter() {
-            #[expect(
-                clippy::single_match,
-                reason = "one arm per check with an admit stage, as succeeded has"
-            )]
+        for check in self.listed.iter() {
+            #[expect(clippy::single_match, reason = "one arm per check with an admit stage")]
             match check {
                 OptionalPreCallCheck::EnforceModelRateLimits => {
-                    enforce_model_rate_limits::admit(cache, deployment, now).await?;
+                    enforce_model_rate_limits::admit(cache, deployment, &self.rate_limits, now)
+                        .await?;
                 }
                 _ => {}
             }
@@ -71,23 +87,18 @@ impl PreCallChecks {
         Ok(())
     }
 
-    /// `async_log_success_event` of each check.
-    pub(crate) async fn succeeded(
+    /// Each check's `settle` stage.
+    pub(crate) async fn settle(
         &self,
         cache: &impl RouterCache,
-        deployment: &Deployment,
-        total_tokens: u64,
+        settled: Settled<'_>,
         now: SystemTime,
     ) {
-        for check in self.0.iter() {
-            #[expect(
-                clippy::single_match,
-                reason = "one arm per check with a success stage, as admit has"
-            )]
+        for check in self.listed.iter() {
+            #[expect(clippy::single_match, reason = "one arm per check with a settle stage")]
             match check {
                 OptionalPreCallCheck::EnforceModelRateLimits => {
-                    enforce_model_rate_limits::count_tokens(cache, deployment, total_tokens, now)
-                        .await;
+                    enforce_model_rate_limits::settle(cache, &settled, now).await;
                 }
                 _ => {}
             }

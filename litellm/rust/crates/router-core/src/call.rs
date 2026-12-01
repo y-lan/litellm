@@ -25,6 +25,7 @@ use crate::{
     mock::MockFailure,
     model_info::provider_model_id,
     outcome::{OutcomeCallbacks, OutcomeWrite},
+    pre_call_checks::Settled,
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
     registry::{Deployment, ResolveKind, ResolveScope},
@@ -1500,10 +1501,12 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(output) => {
                 if !output.deferred {
                     checks
-                        .succeeded(
+                        .settle(
                             self.host.cache(),
-                            &deployment,
-                            output.total_tokens,
+                            Settled::Logged {
+                                deployment: &deployment,
+                                total_tokens: output.total_tokens,
+                            },
                             self.core.clock.now(),
                         )
                         .await;
@@ -1775,6 +1778,18 @@ impl<H: RouterHost> Call<'_, H> {
         failure: &AttemptError,
     ) {
         let counted = if failure.answered_tokens > 0 {
+            self.core
+                .config
+                .pre_call_checks
+                .settle(
+                    self.host.cache(),
+                    Settled::Logged {
+                        deployment,
+                        total_tokens: u64::from(failure.answered_tokens),
+                    },
+                    self.core.clock.now(),
+                )
+                .await;
             self.health()
                 .add_usage(deployment, None, f64::from(failure.answered_tokens), 1.0)
                 .await

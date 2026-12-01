@@ -1,10 +1,14 @@
 //! `enforce_model_rate_limits` (`ModelRateLimitingCheck`): an attempt on a deployment past its
 //! declared `tpm`, `rpm`, `tpd` or `rpd` is refused, on the counters in the router's cache.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use jiff::civil::Time;
 use litellm_router_types::Spelled;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -14,6 +18,8 @@ use crate::{
     health::current_minute,
     registry::Deployment,
 };
+
+use super::Settled;
 
 /// `RoutingArgs.ttl` and `RoutingArgs.daily_ttl`.
 const MINUTE: Duration = Duration::from_secs(60);
@@ -179,14 +185,39 @@ impl Window {
     }
 }
 
+/// Whether `deployment` limits its tokens both as `itpm`/`otpm` and as `tpm`/`rpm`, each of which is
+/// enforced (`_warn_io_token_and_tpm_rpm_coexist_once`).
+fn limits_tokens_both_ways(deployment: &Deployment) -> bool {
+    let limits = Limits::of(deployment);
+    deployment.has_io_token_limits() && (limits.tpm.is_some() || limits.rpm.is_some())
+}
+
+/// The deployments already warned about declaring `itpm`/`otpm` beside `tpm`/`rpm`.
+#[derive(Debug, Default)]
+pub(crate) struct Warned(Mutex<HashSet<String>>);
+
+impl Warned {
+    /// Whether `deployment` limits its tokens both ways and has not been warned of it yet.
+    fn first_time(&self, deployment: &Deployment) -> bool {
+        limits_tokens_both_ways(deployment) && self.0.lock().insert(deployment.id.clone())
+    }
+}
+
 /// `ModelRateLimitingCheck.async_pre_call_check`: the deployment's token windows must have room,
 /// then its request windows count this request in one round trip, refunded when that goes past a
 /// limit. A cache that fails lets the request through.
 pub(crate) async fn admit(
     cache: &impl RouterCache,
     deployment: &Deployment,
+    warned: &Warned,
     now: SystemTime,
 ) -> Result<(), Error> {
+    if warned.first_time(deployment) {
+        tracing::warn!(
+            "Deployment '{}' configures itpm/otpm alongside tpm/rpm; both limit types are enforced on this deployment",
+            deployment.id
+        );
+    }
     let Windows { tokens, requests } = Limits::of(deployment).windows(now);
     for window in &tokens {
         let Some(limit) = window.limit else {
@@ -237,9 +268,19 @@ pub(crate) async fn admit(
     Err(over)
 }
 
+/// The `settle` stage: logged tokens count against the deployment's token windows.
+pub(crate) async fn settle(cache: &impl RouterCache, settled: &Settled<'_>, now: SystemTime) {
+    match settled {
+        Settled::Logged {
+            deployment,
+            total_tokens,
+        } => count_tokens(cache, deployment, *total_tokens, now).await,
+    }
+}
+
 /// `ModelRateLimitingCheck.async_log_success_event`: a success's tokens count against the
 /// deployment's minute and day, whether or not it declares a limit.
-pub(crate) async fn count_tokens(
+async fn count_tokens(
     cache: &impl RouterCache,
     deployment: &Deployment,
     total_tokens: u64,
@@ -300,6 +341,23 @@ mod tests {
         assert_eq!(limits(entry), expected);
     }
 
+    #[rstest]
+    #[case::itpm_beside_tpm(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "itpm": 1, "tpm": 2}}), true)]
+    #[case::otpm_in_model_info_beside_rpm_on_the_entry(serde_json::json!({"model_name": "m", "rpm": 2, "litellm_params": {"model": "a/b"}, "model_info": {"otpm": 1}}), true)]
+    #[case::itpm_alone(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "itpm": 1}}), false)]
+    #[case::tpm_alone(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "tpm": 2}}), false)]
+    #[case::itpm_beside_daily_limits(serde_json::json!({"model_name": "m", "litellm_params": {"model": "a/b", "itpm": 1, "tpd": 2, "rpd": 3}}), false)]
+    fn a_deployment_limits_tokens_both_ways_when_it_sets_io_and_minute_limits(
+        #[case] entry: serde_json::Value,
+        #[case] expected: bool,
+    ) {
+        let spec = serde_json::from_value(entry).unwrap();
+        assert_eq!(
+            limits_tokens_both_ways(&Deployment::from_spec(spec).unwrap()),
+            expected
+        );
+    }
+
     /// 2024-03-01 00:30:00 UTC.
     fn half_past_midnight() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_709_253_000)
@@ -327,6 +385,28 @@ mod tests {
                 limits.until_reset(half_past_midnight())
             ),
             (day.to_owned(), Duration::from_secs(until_reset))
+        );
+    }
+
+    #[rstest]
+    fn a_deployment_limiting_tokens_both_ways_is_warned_of_once() {
+        let warned = Warned::default();
+        let both = |id: &str| {
+            let spec = serde_json::from_value(serde_json::json!({
+                "model_name": "m",
+                "litellm_params": {"model": "a/b", "itpm": 10, "tpm": 100},
+                "model_info": {"id": id},
+            }))
+            .unwrap();
+            Deployment::from_spec(spec).unwrap()
+        };
+        assert_eq!(
+            [
+                warned.first_time(&both("d1")),
+                warned.first_time(&both("d1")),
+                warned.first_time(&both("d2")),
+            ],
+            [true, false, true]
         );
     }
 }

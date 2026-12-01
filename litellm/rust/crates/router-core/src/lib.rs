@@ -614,10 +614,12 @@ impl Router {
         self.core
             .config
             .pre_call_checks
-            .succeeded(
+            .settle(
                 cache,
-                &deployment,
-                total_tokens as u64,
+                pre_call_checks::Settled::Logged {
+                    deployment: &deployment,
+                    total_tokens: total_tokens as u64,
+                },
                 self.core.clock.now(),
             )
             .await;
