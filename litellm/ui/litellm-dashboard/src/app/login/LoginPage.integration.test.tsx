@@ -8,6 +8,7 @@ const mockPush = vi.fn();
 const mockReplace = vi.fn();
 const mockMutate = vi.fn();
 const mockSelectWorker = vi.fn();
+const mockDisconnectFromWorker = vi.fn();
 
 vi.mock("next/navigation", () => ({
   useRouter: vi.fn(() => ({ push: mockPush, replace: mockReplace })),
@@ -47,12 +48,12 @@ vi.mock("@/hooks/useWorker", () => ({
     selectedWorkerId: null,
     selectedWorker: null,
     selectWorker: mockSelectWorker,
-    disconnectFromWorker: vi.fn(),
+    disconnectFromWorker: mockDisconnectFromWorker,
   })),
 }));
 
 import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
-import { switchToWorkerUrl } from "@/components/networking";
+import { exchangeLoginCode, switchToWorkerUrl } from "@/components/networking";
 
 let WORKERS: { worker_id: string; name: string; url: string }[] = [];
 
@@ -77,7 +78,15 @@ const originalLocation = window.location;
 describe("LoginPage submit payload", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     WORKERS = [];
+    mockSelectWorker.mockImplementation((id: string) => {
+      const worker = WORKERS.find((entry) => entry.worker_id === id);
+      if (!worker) return;
+      sessionStorage.setItem("litellm_selected_worker_id", id);
+      sessionStorage.setItem("litellm_worker_url", worker.url);
+      switchToWorkerUrl(worker.url);
+    });
     setSearch("");
     (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
       data: {
@@ -88,6 +97,21 @@ describe("LoginPage submit payload", () => {
       },
       isLoading: false,
     });
+  });
+
+  it("does not exchange an SSO code when the selected worker URL changed during sign-in", async () => {
+    sessionStorage.setItem("litellm_selected_worker_id", "worker-a");
+    sessionStorage.setItem("litellm_worker_url", "https://old-worker.example");
+    WORKERS = [{ worker_id: "worker-a", name: "Worker A", url: "https://worker.example" }];
+    (useUIConfig as ReturnType<typeof vi.fn>).mockReturnValue({
+      data: { is_control_plane: true, workers: WORKERS, sso_configured: true },
+      isLoading: false,
+    });
+    setSearch("?login=success&code=test-code");
+    renderLoginPage();
+    expect(await screen.findByRole("button", { name: "Login with SSO" })).toBeVisible();
+    expect(mockDisconnectFromWorker).toHaveBeenCalled();
+    expect(exchangeLoginCode).not.toHaveBeenCalled();
   });
 
   afterEach(() => {
@@ -118,6 +142,30 @@ describe("LoginPage submit payload", () => {
 
     await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(1));
     expect(mockMutate.mock.calls[0][0]).toStrictEqual({ username: "admin", password: "sk-9876", useV3: false });
+  });
+
+  it("reauthenticates to the saved worker from login without a worker parameter", async () => {
+    const user = userEvent.setup();
+    const url = "https://worker.example";
+    WORKERS = [{ worker_id: "worker-a", name: "Worker A", url }];
+    sessionStorage.setItem("litellm_selected_worker_id", "worker-a");
+    sessionStorage.setItem("litellm_worker_url", url);
+    vi.mocked(useUIConfig).mockReturnValue({
+      data: { is_control_plane: true, workers: WORKERS },
+      isLoading: false,
+    } as ReturnType<typeof useUIConfig>);
+    renderLoginPage();
+
+    fireEvent.change(await screen.findByLabelText("Username"), { target: { value: "admin" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+    await user.click(screen.getByRole("button", { name: "Login" }));
+
+    expect(mockMutate.mock.calls[0][0]).toStrictEqual({
+      username: "admin",
+      password: "test-password",
+      useV3: true,
+    });
+    expect(switchToWorkerUrl).toHaveBeenCalledWith(url);
   });
 
   it("blocks submit and shows both required messages when the fields are empty", async () => {
@@ -161,6 +209,7 @@ describe("LoginPage submit payload", () => {
     await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(1));
     expect(mockMutate.mock.calls[0][0]).toStrictEqual({ username: "admin", password: "sk-9876", useV3: true });
     expect(switchToWorkerUrl).toHaveBeenCalledWith("http://worker-b:4000");
+    expect(mockSelectWorker).toHaveBeenCalledBefore(mockMutate);
   });
 
   it("switches to the selected worker url and sends useV3:true when a worker is preselected", async () => {
@@ -188,5 +237,6 @@ describe("LoginPage submit payload", () => {
     await waitFor(() => expect(mockMutate).toHaveBeenCalledTimes(1));
     expect(mockMutate.mock.calls[0][0]).toStrictEqual({ username: "admin", password: "sk-9876", useV3: true });
     expect(switchToWorkerUrl).toHaveBeenCalledWith("http://worker-a:4000");
+    expect(mockSelectWorker).toHaveBeenCalledBefore(mockMutate);
   });
 });
