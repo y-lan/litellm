@@ -1,6 +1,6 @@
 from typing import Final
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, MetaData, Table, Text, UniqueConstraint, false, func
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, MetaData, Table, Text, UniqueConstraint, false, func, true
 from sqlalchemy.dialects.postgresql import JSONB
 
 metadata: Final = MetaData()
@@ -69,4 +69,29 @@ fleet_model_dataplanes: Final = Table(
     Column("last_error", Text),
     Column("unreachable", Boolean, nullable=False, server_default=false()),
     UniqueConstraint("dataplane_id", "model_id"),
+)
+
+fleet_keys: Final = Table(
+    "control_plane_fleet_keys",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("key_alias", Text, nullable=False),
+    Column("desired", JSONB(none_as_null=True)),
+    Column("revision", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+)
+
+fleet_key_dataplanes: Final = Table(
+    "control_plane_fleet_key_dataplanes",
+    metadata,
+    Column("fleet_key_id", Text, ForeignKey("control_plane_fleet_keys.id"), primary_key=True),
+    Column("dataplane_id", Text, primary_key=True),
+    Column("dataplane_url", Text, nullable=False),
+    Column("key_id", Text, nullable=False),
+    Column("managed", Boolean, nullable=False, server_default=true()),
+    Column("applied_revision", Text),
+    Column("attempted_revision", Text),
+    Column("last_error", Text),
+    Column("unreachable", Boolean, nullable=False, server_default=false()),
+    UniqueConstraint("dataplane_id", "key_id"),
 )
