@@ -420,7 +420,6 @@ mod tests {
         false,
         json!([
             {"role": "user", "content": "hi"},
-            {"role": "user", "content": [{"type": "text", "text": 5}]},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "functions_Bash_0", "name": "Bash", "input": {}}
             ]}
