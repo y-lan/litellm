@@ -474,7 +474,7 @@ async fn the_request_context_carries_the_shaped_params_without_model_or_messages
     let upstream = upstream([message_response()]).await;
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 vertex: Default::default(),
                 cache_points: Default::default(),
                 settings: MessagesSettings {
@@ -507,12 +507,12 @@ async fn the_request_context_keeps_the_nested_fields_additional_drop_params_stri
     let tool = json!({"name": "lookup", "input_schema": {"type": "object"}, "input_examples": [{"q": "x"}]});
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 settings: MessagesSettings {
                     additional_drop_params: vec!["tools[*].input_examples".into()],
                     ..MessagesSettings::default()
                 },
-                ..MessagesShaping::default()
+                ..MessagesCallConfig::default()
             },
             ..with_fields(call, json!({"tools": [tool.clone()]}))
         },
@@ -536,7 +536,7 @@ async fn the_request_context_leaves_out_a_listed_param_the_model_refuses(call: M
     let upstream = upstream([message_response()]).await;
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 vertex: Default::default(),
                 cache_points: Default::default(),
                 settings: MessagesSettings {
@@ -587,9 +587,9 @@ async fn the_request_context_carries_the_requested_reasoning_not_its_translation
     let upstream = upstream([message_response()]).await;
     let host = RecordingHost::passthrough(authenticated(
         MessagesCall {
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 capabilities,
-                ..MessagesShaping::default()
+                ..MessagesCallConfig::default()
             },
             ..with_fields(call, fields.clone())
         },

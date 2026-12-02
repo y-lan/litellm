@@ -1,5 +1,7 @@
-use litellm_llms_types::formats::messages::CacheControl;
+use litellm_llms_types::{formats::messages::CacheControl, recognized::Recognized};
 use serde::{Deserialize, Serialize};
+
+pub type CacheControlInjectionPoints = Recognized<Vec<Recognized<CacheControlInjectionPoint>>>;
 
 /// One entry of a deployment's `cache_control_injection_points`: where LiteLLM puts a
 /// `cache_control` breakpoint the caller did not send. Python's `CacheControlInjectionPoint`.
@@ -43,7 +45,7 @@ mod tests {
         let point: Recognized<CacheControlInjectionPoint> =
             serde_json::from_value(written.clone()).unwrap();
 
-        assert!(point.known().is_some());
+        assert!(point.as_known().is_some());
         assert_eq!(serde_json::to_value(point).unwrap(), written);
     }
 

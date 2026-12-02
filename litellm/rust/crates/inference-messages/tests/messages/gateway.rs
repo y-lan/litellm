@@ -20,12 +20,12 @@ fn gateway_call(call: MessagesCall, api_base: String, mcp_gateway: bool) -> Mess
     MessagesCall {
         api_key: Some("sk-ant-test".into()),
         api_base: Some(api_base),
-        shaping: MessagesShaping {
+        shaping: MessagesCallConfig {
             settings: MessagesSettings {
                 mcp_gateway,
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
         ..call
     }

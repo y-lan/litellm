@@ -4,17 +4,17 @@ use std::time::Duration;
 
 use axum::{Json, body::Bytes, http::HeaderMap, response::Response};
 use futures_util::StreamExt;
-use litellm_cache_control_injection::messages::CachePoints;
 use litellm_cache_response::CachePolicy;
 use litellm_config::Spelled;
 use litellm_framer::sse;
 use litellm_host::call::CallOutput;
 use litellm_host_http::Sse;
 use litellm_inference_messages::{
-    MessagesBody, MessagesCall, MessagesRoute, MessagesSettings, MessagesShaping, VertexShaping,
+    MessagesBody, MessagesCall, MessagesCallConfig, MessagesRoute, MessagesSettings, VertexShaping,
     messages_body, route::Messages,
 };
 use litellm_llms::anthropic::model_capabilities::messages_route_capabilities;
+use litellm_llms::base_llm::messages::cache_points::CachePoints;
 use litellm_llms::vertex_ai::common_utils::supported_regions;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_llms_types::formats::messages::{
@@ -187,7 +187,8 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             deployment,
             cost_map.catalog(),
             &self.gateway.messages_settings,
-        );
+        )
+        .map_err(litellm_inference::Error::Declined)?;
         shaping.settings.pricing = pricing::priced_as(
             deployment,
             cost_map.catalog(),
@@ -262,11 +263,11 @@ fn shaping(
     deployment: &Deployment,
     catalog: &Catalog,
     configured: &MessagesSettings,
-) -> MessagesShaping {
+) -> Result<MessagesCallConfig, litellm_core_utils::decline::Decline> {
     let params = &deployment.params;
     let drop_params = configured.global_drop_params || is_set(params.drop_params.as_ref());
     let base_model = params.extra.get("base_model").and_then(Value::as_str);
-    MessagesShaping {
+    Ok(MessagesCallConfig {
         settings: MessagesSettings {
             drop_params,
             drops_unsupported_params: drop_params,
@@ -291,23 +292,19 @@ fn shaping(
                     .and_then(Value::as_bool)
             },
         ),
-        cache_points: params
-            .cache_control_injection_points
-            .as_ref()
-            .and_then(CachePoints::served)
-            .unwrap_or_default(),
+        cache_points: CachePoints::from_setting(params.cache_control_injection_points.as_ref())?,
         vertex: match deployment.provider() {
             VERTEX_AI => VertexShaping {
                 supported_regions: supported_regions(catalog, &params.model),
             },
             _ => VertexShaping::default(),
         },
-    }
+    })
 }
 
 fn project(
     deployment: &Deployment,
-    deployment_shaping: MessagesShaping,
+    deployment_shaping: MessagesCallConfig,
     body: Map<String, Value>,
     headers: &HeaderMap,
     max_base64_length: usize,
@@ -352,13 +349,16 @@ fn project(
 /// kwargs over the deployment's (`{**deployment, **request}`). The request's `drop_params` turns
 /// dropping on or off for its call, and `litellm_settings.drop_params` keeps it on whatever the
 /// request says (`litellm.drop_params or drop_params`).
-fn with_request_settings(shaping: MessagesShaping, body: &Map<String, Value>) -> MessagesShaping {
+fn with_request_settings(
+    shaping: MessagesCallConfig,
+    body: &Map<String, Value>,
+) -> MessagesCallConfig {
     let settings = shaping.settings;
     let drops = body
         .get("drop_params")
         .map(|requested| settings.global_drop_params || is_on(requested));
     let additional_drop_params = body.get("additional_drop_params").map(drop_paths);
-    MessagesShaping {
+    MessagesCallConfig {
         settings: MessagesSettings {
             drop_params: drops.unwrap_or(settings.drop_params),
             drops_unsupported_params: drops.unwrap_or(settings.drops_unsupported_params),
@@ -373,14 +373,14 @@ fn with_request_settings(shaping: MessagesShaping, body: &Map<String, Value>) ->
 /// `include_cost_in_streaming_usage` turned on for the call by its own header, as Python's
 /// `stream_cost_injection_requested` reads it, except that the header is read by the one flag rule
 /// where Python takes only `true`.
-fn with_header_stream_cost(shaping: MessagesShaping, headers: &HeaderMap) -> MessagesShaping {
+fn with_header_stream_cost(shaping: MessagesCallConfig, headers: &HeaderMap) -> MessagesCallConfig {
     let requested = headers
         .get(INCLUDE_COST_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|text| lax_bool(&text.into()))
         == Some(true);
     let settings = shaping.settings;
-    MessagesShaping {
+    MessagesCallConfig {
         settings: MessagesSettings {
             whole_sse_frames: settings.whole_sse_frames || requested,
             inject_stream_cost: settings.inject_stream_cost || requested,
@@ -523,8 +523,8 @@ mod tests {
     use super::*;
     use crate::test_support::deployment;
 
-    fn deployment_shaping(global: bool, drop_params: bool) -> MessagesShaping {
-        MessagesShaping {
+    fn deployment_shaping(global: bool, drop_params: bool) -> MessagesCallConfig {
+        MessagesCallConfig {
             settings: MessagesSettings {
                 global_drop_params: global,
                 drop_params,
@@ -532,7 +532,7 @@ mod tests {
                 additional_drop_params: vec!["deployment".to_owned()],
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         }
     }
 
@@ -637,7 +637,9 @@ mod tests {
             ..MessagesSettings::default()
         };
 
-        let settings = shaping(&deployment, &catalog(), &configured).settings;
+        let settings = shaping(&deployment, &catalog(), &configured)
+            .unwrap()
+            .settings;
 
         assert_eq!(
             (settings.drop_params, settings.drops_unsupported_params),
@@ -652,8 +654,9 @@ mod tests {
     fn model_info_flags_reach_the_deployment(#[case] model_info: Value, #[case] expected: bool) {
         let deployment = deployment(json!({"model": "anthropic/claude-unlisted-9"}), model_info);
 
-        let capabilities =
-            shaping(&deployment, &catalog(), &MessagesSettings::default()).capabilities;
+        let capabilities = shaping(&deployment, &catalog(), &MessagesSettings::default())
+            .unwrap()
+            .capabilities;
 
         assert_eq!(capabilities.supports_reasoning, expected);
     }
@@ -671,7 +674,9 @@ mod tests {
             ..MessagesSettings::default()
         };
 
-        let settings = shaping(&deployment, &catalog(), &configured).settings;
+        let settings = shaping(&deployment, &catalog(), &configured)
+            .unwrap()
+            .settings;
 
         assert_eq!(
             (
@@ -696,7 +701,9 @@ mod tests {
             json!({}),
         );
 
-        let settings = shaping(&deployment, &catalog(), &MessagesSettings::default()).settings;
+        let settings = shaping(&deployment, &catalog(), &MessagesSettings::default())
+            .unwrap()
+            .settings;
 
         assert_eq!(settings.additional_drop_params, expected);
     }

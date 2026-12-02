@@ -44,9 +44,10 @@ pub use transport::{
     Delivered, Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
 };
 pub use types::{
-    MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
+    MessagesBody, MessagesCall, MessagesCallConfig, MessagesCallResponse, MessagesSettings,
     VertexShaping, litellm_params, messages_body,
 };
+pub type MessagesShaping = MessagesCallConfig;
 pub use usage::{Unpriced, detect_unpriced};
 pub use workload_identity::WorkloadIdentity;
 

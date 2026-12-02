@@ -397,7 +397,7 @@ async fn a_mock_is_stored_under_the_caller_key_only_when_unstreamed(
     #[case] stored: bool,
 ) {
     use litellm_inference_messages::{
-        MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
+        MessagesBody, MessagesCall, MessagesCallConfig, MessagesCallResponse, MessagesSettings,
     };
 
     let mock = json!({"id": "msg_mock", "type": "message", "role": "assistant", "model": "native-test",
@@ -413,7 +413,7 @@ async fn a_mock_is_stored_under_the_caller_key_only_when_unstreamed(
         api_key: Some("key".into()), api_base: Some(upstream.uri()), custom_llm_provider: Some("anthropic".into()),
         litellm_params: Default::default(), extra_headers: None, provider_specific_header: None,
         timeout: None,
-        shaping: MessagesShaping {
+        shaping: MessagesCallConfig {
             settings: MessagesSettings {
                 mock_response: serde_json::from_value(mock.clone()).unwrap(),
                 ..Default::default()

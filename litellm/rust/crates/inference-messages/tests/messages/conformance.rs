@@ -450,7 +450,7 @@ async fn a_rejected_native_output_is_sent_again_without_it_as_main_does(
         &server,
         route,
         MessagesCall {
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 capabilities: MessagesModelCapabilities {
                     bedrock: BedrockCapabilities {
                         native_output: NativeOutputSupport {

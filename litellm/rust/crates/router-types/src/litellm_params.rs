@@ -1,9 +1,8 @@
 use std::{collections::BTreeMap, fmt, ops::Deref};
 
+use crate::CacheControlInjectionPoints;
 use jiff::civil::Time;
 use litellm_auth_types::{AwsParams, ClaudePlatformParams, ParamSpec, VertexParams};
-use litellm_cache_control_injection::CacheControlInjectionPoint;
-use litellm_llms_types::recognized::Recognized;
 use litellm_secret_value::SecretValue;
 
 use serde::Deserialize;
@@ -60,8 +59,7 @@ pub struct LitellmParams {
     pub provider_affinity_header: Option<String>,
     /// Where LiteLLM adds prompt cache breakpoints to a call. An entry, or a whole value, Python's
     /// hook reads otherwise than as a point is kept as written.
-    pub cache_control_injection_points:
-        Option<Recognized<Vec<Recognized<CacheControlInjectionPoint>>>>,
+    pub cache_control_injection_points: Option<CacheControlInjectionPoints>,
     /// The Bedrock Mantle workspace a call is billed to, sent as `anthropic-workspace-id`.
     pub aws_bedrock_project_id: Option<String>,
     #[serde(flatten)]

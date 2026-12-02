@@ -9,7 +9,7 @@ use litellm_host_python::{
     InvokeError, PythonBinding, effective_py_args, from_py, json_from_py, to_py,
 };
 use litellm_inference_messages::{
-    DecodingError, Error, MessagesCall, MessagesHostCall, MessagesSettings, MessagesShaping,
+    DecodingError, Error, MessagesCall, MessagesCallConfig, MessagesHostCall, MessagesSettings,
     UnencodableHeader, UnsendableUrl, VertexShaping, litellm_params, messages_body,
     route::{Messages, MessagesStreamHead},
 };
@@ -833,7 +833,7 @@ impl MessagesPythonHost {
             },
             _ => VertexShaping::default(),
         };
-        let shaping = MessagesShaping {
+        let shaping = MessagesCallConfig {
             capabilities,
             vertex,
             cache_points: Default::default(),

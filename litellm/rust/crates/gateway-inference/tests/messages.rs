@@ -129,8 +129,19 @@ async fn deployment_sampling_params_sit_under_the_client_body(
     assert_eq!(response.status(), 200);
 }
 
+#[rstest]
+#[case::text(false, json!("be terse"), json!("more"))]
+#[case::drop_malformed_trailing_blocks(
+    true,
+    json!([{"type":"text","text":"be terse"},{"type":"text","text":5}]),
+    json!([{"type":"text","text":"more"},{"type":"text","text":5}]),
+)]
 #[tokio::test]
-async fn deployment_cache_points_reach_the_provider_as_breakpoints() {
+async fn deployment_cache_points_reach_the_provider_as_breakpoints(
+    #[case] drop_params: bool,
+    #[case] system: Value,
+    #[case] last_user: Value,
+) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -153,6 +164,7 @@ async fn deployment_cache_points_reach_the_provider_as_breakpoints() {
         &upstream.uri(),
         json!({
             "model": "anthropic/test-model",
+            "drop_params": drop_params,
             "cache_control_injection_points": [
                 {"location": "message", "role": "system", "control": {"type": "ephemeral", "ttl": "1h"}},
                 {"location": "message", "index": -1, "control": {"type": "ephemeral", "ttl": "5m"}},
@@ -166,17 +178,37 @@ async fn deployment_cache_points_reach_the_provider_as_breakpoints() {
         json!({
             "model": "public/model",
             "max_tokens": 16,
-            "system": "be terse",
+            "system": system,
             "messages": [
                 {"role": "user", "content": "hi"},
                 {"role": "assistant", "content": "hello"},
-                {"role": "user", "content": "more"},
+                {"role": "user", "content": last_user},
             ],
         }),
     )
     .await;
 
     assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn unsupported_deployment_cache_points_decline_before_contacting_the_provider() {
+    let upstream = MockServer::start().await;
+    let model = "anthropic/test-model";
+    let app = support::app_with_litellm_params(
+        model,
+        &upstream.uri(),
+        json!({"model": model, "cache_control_injection_points": [{"location": "tool_config"}]}),
+    );
+    let response = support::post(
+        app,
+        "/v1/messages",
+        messages_request("public/model", json!({})),
+    )
+    .await;
+
+    assert_eq!(response.status(), 501);
+    assert!(upstream.received_requests().await.unwrap().is_empty());
 }
 
 #[rstest]

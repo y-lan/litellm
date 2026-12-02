@@ -25,7 +25,8 @@ use litellm_llms_types::{
 };
 use serde_json::{Map, Value};
 
-use crate::CacheControlInjectionPoint;
+use litellm_core_utils::decline::Decline;
+use litellm_router_types::{CacheControlInjectionPoint, CacheControlInjectionPoints};
 
 /// "A maximum of 4 blocks with cache_control may be provided."
 const LIMIT: usize = 4;
@@ -55,49 +56,48 @@ enum At {
 }
 
 impl CachePoints {
-    /// The points as this route places them, or `None` when the config holds one it does not:
-    /// a `tool_config` point, a message point that names neither a role nor an index, or a
-    /// value Python's hook reads otherwise than as a point.
-    pub fn served(
-        written: &Recognized<Vec<Recognized<CacheControlInjectionPoint>>>,
-    ) -> Option<Self> {
-        let Recognized::Known(written) = written else {
-            return None;
+    pub fn from_setting(setting: Option<&CacheControlInjectionPoints>) -> Result<Self, Decline> {
+        let mut points = Self::default();
+        let Some(setting) = setting else {
+            return Ok(points);
         };
-        written
-            .iter()
-            .try_fold(Self::default(), |points, point| match point {
-                Recognized::Known(CacheControlInjectionPoint::Message {
+        let unsupported = Decline::new("unsupported cache_control_injection_points");
+        let written = setting.as_known().ok_or(unsupported)?;
+        for point in written {
+            match point.as_known().ok_or(unsupported)? {
+                CacheControlInjectionPoint::Message {
                     role: Some(role),
                     control,
                     ..
-                }) if role == SYSTEM => Some(Self {
-                    system: points.system.or_else(|| Some(control_or_default(control))),
-                    ..points
-                }),
-                Recognized::Known(CacheControlInjectionPoint::Message {
+                } if role == SYSTEM => {
+                    points
+                        .system
+                        .get_or_insert_with(|| control_or_default(control));
+                }
+                CacheControlInjectionPoint::Message {
                     index: Some(index),
                     control,
                     ..
-                }) => Some(points.with(At::Index(*index), control)),
-                Recognized::Known(CacheControlInjectionPoint::Message {
+                } => {
+                    points.messages.push(MessagePoint {
+                        at: At::Index(*index),
+                        control: control_or_default(control),
+                    });
+                }
+                CacheControlInjectionPoint::Message {
                     role: Some(role),
                     control,
                     ..
-                }) => Some(points.with(At::Role(role.clone()), control)),
-                _ => None,
-            })
-    }
-
-    fn with(self, at: At, control: &Option<CacheControl>) -> Self {
-        let point = MessagePoint {
-            at,
-            control: control_or_default(control),
-        };
-        Self {
-            messages: self.messages.into_iter().chain([point]).collect(),
-            ..self
+                } => {
+                    points.messages.push(MessagePoint {
+                        at: At::Role(role.clone()),
+                        control: control_or_default(control),
+                    });
+                }
+                _ => return Err(unsupported),
+            }
         }
+        Ok(points)
     }
 
     fn is_empty(&self) -> bool {
@@ -288,57 +288,89 @@ impl<'a> Census<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    System,
+    Message(usize),
+}
+
 impl At {
-    fn targets(&self, messages: &[Seat<'_>]) -> Vec<usize> {
-        match self {
+    fn targets<'a>(&'a self, messages: &'a [Seat<'_>]) -> impl Iterator<Item = usize> + 'a {
+        let len = messages.len();
+        let range = match self {
+            Self::Role(_) => 0..len,
             Self::Index(index) => {
-                let count = i64::try_from(messages.len()).unwrap_or(i64::MAX);
-                let from_start = if *index < 0 { index + count } else { *index };
-                usize::try_from(from_start)
-                    .ok()
-                    .filter(|target| *target < messages.len())
-                    .into_iter()
-                    .collect()
+                let offset = if *index < 0 {
+                    usize::try_from(index.unsigned_abs())
+                        .ok()
+                        .and_then(|from_end| len.checked_sub(from_end))
+                } else {
+                    usize::try_from(*index).ok()
+                };
+                offset.filter(|&i| i < len).map_or(0..0, |i| i..i + 1)
             }
-            Self::Role(role) => messages
-                .iter()
-                .enumerate()
-                .filter(|(_, seat)| seat.role == Some(role.as_str()))
-                .map(|(target, _)| target)
-                .collect(),
-        }
+        };
+        range.filter(|&i| match self {
+            Self::Role(role) => messages[i].role == Some(role),
+            Self::Index(_) => true,
+        })
+    }
+}
+
+impl Seat<'_> {
+    fn available_block(&self) -> Option<usize> {
+        self.last.filter(|_| self.marks == 0)
     }
 }
 
 fn plan(points: &CachePoints, census: &Census<'_>) -> Plan {
-    let limit = LIMIT.saturating_sub(census.outside);
-    let in_messages: usize = census.messages.iter().map(|seat| seat.marks).sum();
     let system = points
         .system
         .as_ref()
-        .filter(|_| census.system.marks == 0 && in_messages < limit)
-        .and_then(|control| Some((census.system.last?, control.clone())));
-    let budget = limit.saturating_sub(census.system.marks + usize::from(system.is_some()));
-    let targets = points.messages.iter().flat_map(|point| {
-        point
-            .at
-            .targets(&census.messages)
-            .into_iter()
-            .map(move |target| (target, &point.control))
+        .zip(census.system.available_block())
+        .map(|(control, block)| (Target::System, block, control));
+    let messages = points.messages.iter().flat_map(|point| {
+        point.at.targets(&census.messages).filter_map(move |i| {
+            Some((
+                Target::Message(i),
+                census.messages[i].available_block()?,
+                &point.control,
+            ))
+        })
     });
-    let mut messages = vec![None; census.messages.len()];
-    let mut used = in_messages;
-    for (target, control) in targets {
-        if used >= budget {
-            break;
-        }
-        let seat = &census.messages[target];
-        if let (0, None, Some(block)) = (seat.marks, &messages[target], seat.last) {
-            messages[target] = Some((block, control.clone()));
-            used += 1;
+    let marks = census.outside
+        + census.system.marks
+        + census.messages.iter().map(|seat| seat.marks).sum::<usize>();
+    select_placements(
+        system.into_iter().chain(messages),
+        LIMIT.saturating_sub(marks),
+        census.messages.len(),
+    )
+}
+
+fn select_placements<'a>(
+    mut candidates: impl Iterator<Item = (Target, usize, &'a CacheControl)>,
+    budget: usize,
+    message_count: usize,
+) -> Plan {
+    let mut plan = Plan {
+        system: None,
+        messages: vec![None; message_count],
+    };
+    let mut left = budget;
+    while left > 0
+        && let Some((target, block, control)) = candidates.next()
+    {
+        let slot = match target {
+            Target::System => &mut plan.system,
+            Target::Message(i) => &mut plan.messages[i],
+        };
+        if slot.is_none() {
+            *slot = Some((block, control.clone()));
+            left -= 1;
         }
     }
-    Plan { system, messages }
+    plan
 }
 
 fn marked(block: ContentBlock, control: CacheControl) -> ContentBlock {
@@ -489,7 +521,7 @@ mod tests {
     use super::{CachePoints, inject};
 
     fn points(written: Value) -> Option<CachePoints> {
-        CachePoints::served(&serde_json::from_value(written).unwrap())
+        CachePoints::from_setting(Some(&serde_json::from_value(written).unwrap())).ok()
     }
 
     fn with_model(fields: Value) -> Value {
@@ -551,7 +583,7 @@ mod tests {
         json!({"system": "s", "messages": [{"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "2", "cache_control": {"type": "ephemeral"}}]}, {"role": "assistant", "content": [{"type": "text", "text": "3", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "4", "cache_control": {"type": "ephemeral"}}]}, {"role": "user", "content": [{"type": "text", "text": "q"}]}]}),
     )]
     #[case::three_caller_marks_leave_one_slot(
-        json!([{"location": "message", "role": "system", "control": {"type": "ephemeral", "ttl": "1h"}}, {"location": "message", "index": -1, "control": {"type": "ephemeral", "ttl": "5m"}}]),
+        json!([{"location": "message", "index": -1, "control": {"type": "ephemeral", "ttl": "5m"}}, {"location": "message", "role": "system", "control": {"type": "ephemeral", "ttl": "1h"}}]),
         json!({"system": "s", "messages": [{"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "2", "cache_control": {"type": "ephemeral"}}]}, {"role": "assistant", "content": [{"type": "text", "text": "3", "cache_control": {"type": "ephemeral"}}]}, {"role": "user", "content": "q"}]}),
         json!({"system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}], "messages": [{"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "2", "cache_control": {"type": "ephemeral"}}]}, {"role": "assistant", "content": [{"type": "text", "text": "3", "cache_control": {"type": "ephemeral"}}]}, {"role": "user", "content": [{"type": "text", "text": "q"}]}]}),
     )]

@@ -265,12 +265,12 @@ async fn azure_credentials_resolve_in_pythons_order(
             api_key: api_key.map(Into::into),
             api_base: Some(upstream.uri()),
             extra_headers: headers(extra_headers.iter().copied()),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 settings: MessagesSettings {
                     module_api_key: module_api_key.map(SecretValue::new),
                     ..MessagesSettings::default()
                 },
-                ..MessagesShaping::default()
+                ..MessagesCallConfig::default()
             },
             ..call
         },
@@ -565,12 +565,12 @@ async fn additional_drop_params_remove_fields_before_sending(call: MessagesCall)
     run_message(MessagesCall {
         api_key: Some("sk".into()),
         api_base: Some(upstream.uri()),
-        shaping: MessagesShaping {
+        shaping: MessagesCallConfig {
             settings: MessagesSettings {
                 additional_drop_params: vec!["temperature".into()],
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
         ..with_fields(call, json!({"temperature": 0.5, "top_k": 3}))
     })
@@ -601,12 +601,12 @@ async fn unsigned_thinking_is_dropped_for_an_alias_whose_base_model_names_claude
     run_message(MessagesCall {
         api_key: Some("sk".into()),
         api_base: Some(upstream.uri()),
-        shaping: MessagesShaping {
+        shaping: MessagesCallConfig {
             settings: MessagesSettings {
                 base_model: base_model.map(str::to_owned),
                 ..MessagesSettings::default()
             },
-            ..MessagesShaping::default()
+            ..MessagesCallConfig::default()
         },
         ..with_fields(call, json!({"model": "prod-sonnet", "messages": history}))
     })
@@ -670,9 +670,9 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             extra_headers: headers([("Anthropic-Beta", "caller-beta-2025-01-01")]),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 capabilities,
-                ..MessagesShaping::default()
+                ..MessagesCallConfig::default()
             },
             ..call
         },
@@ -916,7 +916,7 @@ async fn unsupported_params_are_dropped_under_drop_params_and_rejected_without_i
             MessagesCall {
                 api_key: Some("sk".into()),
                 api_base: Some(upstream.uri()),
-                shaping: MessagesShaping {
+                shaping: MessagesCallConfig {
                     vertex: Default::default(),
                     cache_points: Default::default(),
                     capabilities,
@@ -981,12 +981,12 @@ async fn a_speed_dropped_under_drop_params_logs_python_s_warning(
             custom_llm_provider: Some(provider.into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 settings: MessagesSettings {
                     drop_params: true,
                     ..MessagesSettings::default()
                 },
-                ..MessagesShaping::default()
+                ..MessagesCallConfig::default()
             },
             ..with_fields(call, json!({"speed": "fast"}))
         }))
@@ -1012,7 +1012,7 @@ async fn additional_drop_params_clear_a_param_the_model_does_not_support(call: M
     run_message(MessagesCall {
         api_key: Some("sk".into()),
         api_base: Some(upstream.uri()),
-        shaping: MessagesShaping {
+        shaping: MessagesCallConfig {
             vertex: Default::default(),
             cache_points: Default::default(),
             capabilities: sampling_removed(),
@@ -1047,7 +1047,7 @@ async fn reasoning_auto_summary_marks_active_thinking_on_the_wire(
             custom_llm_provider: Some(provider.into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 vertex: Default::default(),
                 cache_points: Default::default(),
                 settings: MessagesSettings {
@@ -1117,9 +1117,9 @@ async fn reasoning_is_translated_by_the_model_capabilities(
             custom_llm_provider: Some(provider.into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 capabilities,
-                ..MessagesShaping::default()
+                ..MessagesCallConfig::default()
             },
             ..call
         },
@@ -1217,12 +1217,12 @@ async fn a_custom_anthropic_base_gets_the_callers_tool_use_ids_whatever_the_mode
         MessagesCall {
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 settings: MessagesSettings {
                     presanitized,
                     ..MessagesSettings::default()
                 },
-                ..MessagesShaping::default()
+                ..MessagesCallConfig::default()
             },
             ..call
         },
@@ -1544,7 +1544,7 @@ async fn system_message_folding_is_selected_by_the_provider(
             litellm_params: Default::default(),
             api_key: Some("sk-azure".into()),
             api_base: Some(upstream.uri()),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 settings: MessagesSettings {
                     additional_drop_params: drop_params.iter().map(ToString::to_string).collect(),
                     ..call.shaping.settings
@@ -1609,7 +1609,7 @@ async fn provider_validation_runs_before_caller_parameter_removal(
             litellm_params: Default::default(),
             api_key: Some("sk-test".into()),
             api_base: Some(upstream.uri()),
-            shaping: MessagesShaping {
+            shaping: MessagesCallConfig {
                 settings: MessagesSettings {
                     additional_drop_params: vec!["metadata".into()],
                     ..call.shaping.settings
