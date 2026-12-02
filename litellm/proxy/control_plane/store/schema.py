@@ -45,3 +45,28 @@ fleet_team_dataplanes: Final = Table(
     Column("unreachable", Boolean, nullable=False, server_default=false()),
     UniqueConstraint("dataplane_id", "team_id"),
 )
+
+fleet_models: Final = Table(
+    "control_plane_fleet_models",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("model_name", Text, nullable=False),
+    Column("desired", JSONB(none_as_null=True)),
+    Column("revision", Text, nullable=False),
+    Column("updated_by", Text, nullable=False),
+)
+
+fleet_model_dataplanes: Final = Table(
+    "control_plane_fleet_model_dataplanes",
+    metadata,
+    Column("fleet_model_id", Text, ForeignKey("control_plane_fleet_models.id"), primary_key=True),
+    Column("dataplane_id", Text, primary_key=True),
+    Column("dataplane_url", Text, nullable=False),
+    Column("model_id", Text, nullable=False),
+    Column("adopted", Boolean, nullable=False),
+    Column("applied_revision", Text),
+    Column("attempted_revision", Text),
+    Column("last_error", Text),
+    Column("unreachable", Boolean, nullable=False, server_default=false()),
+    UniqueConstraint("dataplane_id", "model_id"),
+)
